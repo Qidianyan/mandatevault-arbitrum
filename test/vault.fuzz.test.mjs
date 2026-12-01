@@ -142,7 +142,7 @@ test("10,000-Run Randomized Parameter EVM Fuzz & Protocol Invariant Suite", asyn
       minProviderReputationBps: p.minRep,
       allowedProvidersRoot: allowlist.root,
       escrowThreshold: p.escrowAt,
-      disputeWindowSeconds: 1_200n,
+      disputeWindowSeconds: 5_400n,
       verifierOverride: zeroAddress,
     };
     const sig = await signAp2Mandate({
@@ -258,14 +258,14 @@ test("10,000-Run Randomized Parameter EVM Fuzz & Protocol Invariant Suite", asyn
   const startMs = performance.now();
 
   for (let iter = 0; iter < TOTAL_FUZZ_RUNS; iter++) {
-    const dt = prng.intBetween(0, 4_500);
+    const dt = iter > 0 && iter % 120 === 0 ? 86_400 : prng.intBetween(0, 800);
     if (dt > 0) {
       chain.timestamp += BigInt(dt);
     }
     chain.blockNumber += 1n;
 
-    // Exercise Escrow Dispute Refunds & Timelock Releases periodically
-    if (iter % 50 === 0 && activeEscrows.length > 0) {
+    // Exercise BOTH Escrow Dispute Refunds (< unlockAt) and Timelock Releases (>= unlockAt) frequently
+    if (iter % 16 === 0 && activeEscrows.length > 0) {
       const targetIdx = prng.intBetween(0, activeEscrows.length - 1);
       const esc = activeEscrows[targetIdx];
       if (chain.timestamp < esc.unlockAt) {
@@ -345,7 +345,6 @@ test("10,000-Run Randomized Parameter EVM Fuzz & Protocol Invariant Suite", asyn
       amount >= 100n &&
       amount <= mandate.maxPerTx &&
       slot.windowEntries.length < 256 &&
-      globalWindowEntries.length < 256 &&
       activeMandateSum + amount <= mandate.maxRolling24h &&
       activeGlobalSum + amount <= globalCap24h &&
       amount <= modelPrincipal;
@@ -468,5 +467,18 @@ test("10,000-Run Randomized Parameter EVM Fuzz & Protocol Invariant Suite", asyn
   console.log(
     `[fuzz] ${TOTAL_FUZZ_RUNS}/${TOTAL_FUZZ_RUNS} EVM fuzz runs PASSED in ${elapsedSec}s | Invariants=100% intact | Stats:`,
     stats,
+  );
+
+  assert.ok(
+    stats.escrowDisputeRefunds > 100,
+    `Expected >100 fuzzed raiseDispute+resolveDispute refunds, got ${stats.escrowDisputeRefunds}`,
+  );
+  assert.ok(
+    stats.escrowTimelockReleases > 100,
+    `Expected >100 fuzzed releaseEscrow timelock releases, got ${stats.escrowTimelockReleases}`,
+  );
+  assert.ok(
+    stats.revertedRolling24h > 50,
+    `Expected >50 fuzzed rolling-24h window reverts, got ${stats.revertedRolling24h}`,
   );
 });

@@ -10,16 +10,33 @@ import {IERC8004Registry} from "./interfaces/IERC8004Registry.sol";
 contract ERC8004AgentRegistry is IERC8004Registry {
     uint16 public constant MAX_BPS = 10_000;
     uint16 public constant REWARD_INCREMENT_BPS = 25;
+    uint256 public constant DEFAULT_MIN_REPUTATION_REWARD_USDC = 250_000; // $0.25 USDC minimum to prevent micro-farming
+    uint16 public constant DEFAULT_MAX_DAILY_REWARD_BPS = 100;           // +1.00% max reputation gain per UTC day
 
     error UnauthorizedCaller();
+    error InvalidZeroAddress();
     error InvalidReputationScore(uint16 provided);
     error ProviderAlreadyRegistered(address provider);
     error ProviderNotRegistered(address provider);
 
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event ReputationGuardrailsUpdated(uint256 minRewardUsdc, uint16 maxDailyRewardBps);
+
+    struct DailyRewardWindow {
+        uint64 epochDay;
+        uint16 gainedBps;
+    }
+
     address public owner;
+    address public pendingOwner;
+    uint256 public minReputationRewardUsdc = DEFAULT_MIN_REPUTATION_REWARD_USDC;
+    uint16 public maxDailyRewardBps = DEFAULT_MAX_DAILY_REWARD_BPS;
+
     mapping(address => bool) public authorizedVaults;
     mapping(address => AgentIdentity) private _identities;
     mapping(address => mapping(bytes32 => bool)) private _capabilities;
+    mapping(address => DailyRewardWindow) private _dailyRewards;
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert UnauthorizedCaller();
@@ -33,6 +50,36 @@ contract ERC8004AgentRegistry is IERC8004Registry {
 
     constructor(address initialOwner) {
         owner = initialOwner == address(0) ? msg.sender : initialOwner;
+    }
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        if (newOwner == address(0)) revert InvalidZeroAddress();
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner) revert UnauthorizedCaller();
+        address prev = owner;
+        owner = pendingOwner;
+        pendingOwner = address(0);
+        emit OwnershipTransferred(prev, owner);
+    }
+
+    function setReputationGuardrails(uint256 minRewardUsdc, uint16 maxDailyBps) external onlyOwner {
+        if (maxDailyBps > MAX_BPS) revert InvalidReputationScore(maxDailyBps);
+        minReputationRewardUsdc = minRewardUsdc;
+        maxDailyRewardBps = maxDailyBps;
+        emit ReputationGuardrailsUpdated(minRewardUsdc, maxDailyBps);
+    }
+
+    function getDailyRewardStatus(address provider) external view returns (uint64 epochDay, uint16 gainedBps) {
+        DailyRewardWindow storage w = _dailyRewards[provider];
+        uint64 currentDay = uint64(block.timestamp / 86_400);
+        if (w.epochDay != currentDay) {
+            return (currentDay, 0);
+        }
+        return (w.epochDay, w.gainedBps);
     }
 
     function setAuthorizedVault(address vault, bool allowed) external onlyOwner {
@@ -117,15 +164,27 @@ contract ERC8004AgentRegistry is IERC8004Registry {
         AgentIdentity storage id = _identities[provider];
         if (!id.registered) revert ProviderNotRegistered(provider);
 
-        unchecked {
-            ++id.fulfilledOrders;
-            id.cumulativeVolumeUsdc += amountUsdc;
+        id.fulfilledOrders += 1;
+        id.cumulativeVolumeUsdc += amountUsdc;
+
+        uint16 updated = id.reputationBps;
+        if (amountUsdc >= minReputationRewardUsdc) {
+            DailyRewardWindow storage w = _dailyRewards[provider];
+            uint64 currentDay = uint64(block.timestamp / 86_400);
+            if (w.epochDay != currentDay) {
+                w.epochDay = currentDay;
+                w.gainedBps = 0;
+            }
+            uint16 remainingDaily = maxDailyRewardBps > w.gainedBps ? maxDailyRewardBps - w.gainedBps : 0;
+            uint16 reward = REWARD_INCREMENT_BPS <= remainingDaily ? REWARD_INCREMENT_BPS : remainingDaily;
+            if (reward > 0) {
+                w.gainedBps += reward;
+                uint256 candidate = uint256(updated) + reward;
+                updated = candidate > MAX_BPS ? MAX_BPS : uint16(candidate);
+                id.reputationBps = updated;
+            }
         }
-        uint16 updated = id.reputationBps + REWARD_INCREMENT_BPS;
-        if (updated > MAX_BPS) {
-            updated = MAX_BPS;
-        }
-        id.reputationBps = updated;
+
         emit FulfillmentRecorded(provider, msg.sender, amountUsdc, updated);
     }
 

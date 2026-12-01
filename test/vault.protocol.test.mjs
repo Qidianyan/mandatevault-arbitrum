@@ -702,3 +702,330 @@ test("5. 200 Red-Team Adversarial Procurement & Prompt-Injection Attack Vectors:
   );
   console.log(`[red-team] 200/200 adversarial vectors blocked (100.00%) | Breakdown:`, categoryBreakdown);
 });
+
+test("6. Red-Team Security PoCs: Cross-Mandate DoS Immunity, Paused/Emergency Dispute Guards, uint192 Bounds, Two-Step Ownable, ERC-8004 Anti-Farming & 8-Torsion Reject", async () => {
+  const fixture = await deployFullProtocolFixture({
+    initialPrincipalUsdc: 1_000_000_000n,
+    globalMaxRolling24h: 500_000_000n,
+    enableStylusPrecompile: true,
+  });
+  const { chain, accounts, capabilities, contracts } = fixture;
+  const proof = buildProviderAllowlistMerkleTree([
+    { provider: accounts.trustedProvider, categoryHash: capabilities.capMarketData },
+    { provider: accounts.trustedProvider, categoryHash: capabilities.capCompute },
+  ]).getProof(accounts.trustedProvider, capabilities.capMarketData);
+
+  // 6A. CRITICAL-2: 256 minimum settlements ($0.0256 total) on Rogue Mandate A MUST NOT DoS Honest Mandate B
+  const { mandate: rogueMandate, signature: rogueSig, allowlist } = await createStandardSignedMandate(fixture, {
+    mandateId: keccak256(stringToHex("rogue-dos-mandate-a")),
+    maxPerTx: 10_000_000n,
+    maxRolling24h: 10_000_000n,
+    allowedProvidersRoot: zeroHash,
+  });
+  const { mandate: honestMandate, signature: honestSig } = await createStandardSignedMandate(fixture, {
+    mandateId: keccak256(stringToHex("honest-mandate-b")),
+    allowedProvidersRoot: allowlist.root,
+  });
+
+  // Execute 256 minimum settlements (100 micro-USDC = $0.0001 each, total $0.0256) on Rogue Mandate A
+  for (let i = 0; i < 256; i++) {
+    await chain.writeContract({
+      from: accounts.agent.address,
+      to: contracts.vault.address,
+      abi: contracts.vault.abi,
+      functionName: "settleX402Payment",
+      args: [
+        rogueMandate,
+        rogueSig,
+        "0x",
+        {
+          paymentNonce: keccak256(stringToHex(`dos-spam-${i}`)),
+          provider: accounts.trustedProvider,
+          amount: 100n, // $0.000100 USDC
+          resourceHash: keccak256(stringToHex(`/spam/${i}`)),
+          expectedPayloadHash: zeroHash,
+          categoryHash: capabilities.capMarketData,
+          merkleProof: [],
+          forceEscrow: false,
+        },
+      ],
+    });
+  }
+
+  // Mandate A's 257th tx MUST revert with RollingWindowTxCountExceeded (per-mandate cap)
+  await assert.rejects(
+    () =>
+      chain.writeContract({
+        from: accounts.agent.address,
+        to: contracts.vault.address,
+        abi: contracts.vault.abi,
+        functionName: "settleX402Payment",
+        args: [
+          rogueMandate,
+          rogueSig,
+          "0x",
+          {
+            paymentNonce: keccak256(stringToHex("dos-spam-256")),
+            provider: accounts.trustedProvider,
+            amount: 100n,
+            resourceHash: keccak256(stringToHex("/spam/256")),
+            expectedPayloadHash: zeroHash,
+            categoryHash: capabilities.capMarketData,
+            merkleProof: [],
+            forceEscrow: false,
+          },
+        ],
+      }),
+    (err) => err.errorName === "RollingWindowTxCountExceeded",
+  );
+
+  // Unrelated Honest Mandate B MUST STILL SUCCEED immediately (0 cross-mandate DoS!)
+  const honestTx = await chain.writeContract({
+    from: accounts.agent.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "settleX402Payment",
+    args: [
+      honestMandate,
+      honestSig,
+      "0x",
+      {
+        paymentNonce: keccak256(stringToHex("honest-after-256-spam")),
+        provider: accounts.trustedProvider,
+        amount: 500_000n,
+        resourceHash: keccak256(stringToHex("/honest/ok")),
+        expectedPayloadHash: zeroHash,
+        categoryHash: capabilities.capMarketData,
+        merkleProof: allowlist.getProof(accounts.trustedProvider, capabilities.capMarketData),
+        forceEscrow: false,
+      },
+    ],
+  });
+  assert.equal(honestTx.result, 0n);
+
+  // 6B. ERC-8004 Anti-Micro-Reputation-Farming: 256 settlements of $0.0001 MUST give +0 bps!
+  // Meanwhile honest 0.50 USDC (>= $0.25 threshold) gave +25 bps (9,200 -> 9,225)
+  const trustedAfterMicro = await chain.readContract({
+    to: contracts.registry.address,
+    abi: contracts.registry.abi,
+    functionName: "getAgentIdentity",
+    args: [accounts.trustedProvider],
+  });
+  assert.equal(Number(trustedAfterMicro.reputationBps), 9_225, "256 micro $0.0001 txs MUST yield +0 bps; only the $0.50 tx rewarded +25 bps");
+
+  // Also test daily reward cap (+100 bps max per UTC day even for qualifying >= $0.25 txs)
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: contracts.registry.address,
+    abi: contracts.registry.abi,
+    functionName: "setProviderReputation",
+    args: [accounts.lowRepProvider, 4_500],
+  });
+  for (let k = 0; k < 6; k++) {
+    await chain.writeContract({
+      from: accounts.owner.address,
+      to: contracts.registry.address,
+      abi: contracts.registry.abi,
+      functionName: "recordSettlementSuccess",
+      args: [accounts.lowRepProvider, 250_000n],
+    });
+  }
+  const lowRepAfter6 = await chain.readContract({
+    to: contracts.registry.address,
+    abi: contracts.registry.abi,
+    functionName: "getAgentIdentity",
+    args: [accounts.lowRepProvider],
+  });
+  assert.equal(Number(lowRepAfter6.reputationBps), 4_600, "Daily reputation gain capped at +100 bps/day (4500 -> 4600, not 4650)");
+
+  // 6C. uint192 overflow protection on setGlobalMaxRolling24h
+  await assert.rejects(
+    () =>
+      chain.writeContract({
+        from: accounts.owner.address,
+        to: contracts.vault.address,
+        abi: contracts.vault.abi,
+        functionName: "setGlobalMaxRolling24h",
+        args: [1n << 192n],
+      }),
+    (err) => err.errorName === "CapExceedsUint192",
+  );
+
+  // 6D. Two-step Ownable transferOwnership + acceptOwnership on MandateVault & ERC8004AgentRegistry
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "transferOwnership",
+    args: [accounts.arbitrator.address],
+  });
+  await assert.rejects(
+    () =>
+      chain.writeContract({
+        from: accounts.attacker.address,
+        to: contracts.vault.address,
+        abi: contracts.vault.abi,
+        functionName: "acceptOwnership",
+      }),
+    (err) => err.errorName === "UnauthorizedCaller",
+  );
+  await chain.writeContract({
+    from: accounts.arbitrator.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "acceptOwnership",
+  });
+  assert.equal(
+    (await chain.readContract({ to: contracts.vault.address, abi: contracts.vault.abi, functionName: "owner" })).toLowerCase(),
+    accounts.arbitrator.address.toLowerCase(),
+  );
+  // Transfer back to accounts.owner for remaining checks
+  await chain.writeContract({ from: accounts.arbitrator.address, to: contracts.vault.address, abi: contracts.vault.abi, functionName: "transferOwnership", args: [accounts.owner.address] });
+  await chain.writeContract({ from: accounts.owner.address, to: contracts.vault.address, abi: contracts.vault.abi, functionName: "acceptOwnership" });
+
+  await chain.writeContract({ from: accounts.owner.address, to: contracts.registry.address, abi: contracts.registry.abi, functionName: "transferOwnership", args: [accounts.arbitrator.address] });
+  await chain.writeContract({ from: accounts.arbitrator.address, to: contracts.registry.address, abi: contracts.registry.abi, functionName: "acceptOwnership" });
+  assert.equal(
+    (await chain.readContract({ to: contracts.registry.address, abi: contracts.registry.abi, functionName: "owner" })).toLowerCase(),
+    accounts.arbitrator.address.toLowerCase(),
+  );
+  await chain.writeContract({ from: accounts.arbitrator.address, to: contracts.registry.address, abi: contracts.registry.abi, functionName: "transferOwnership", args: [accounts.owner.address] });
+  await chain.writeContract({ from: accounts.owner.address, to: contracts.registry.address, abi: contracts.registry.abi, functionName: "acceptOwnership" });
+
+  // 6E. Cross-VM Stylus wasm32 MUST reject Curve25519 Identity public key + R=Identity, S=0 forgery
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "setVerifierApproval",
+    args: [STYLUS_COPROCESSOR_ADDRESS, true],
+  });
+  const identityPubkey = `0x01${"00".repeat(31)}`;
+  const derivedIdentityAddr = `0x${keccak256(identityPubkey).slice(26)}`;
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "setDelegatedAuthorizer",
+    args: [derivedIdentityAddr, true],
+  });
+  const weakKeyMandate = {
+    ...honestMandate,
+    mandateId: keccak256(stringToHex("weak-identity-pk-mandate")),
+    verifierOverride: STYLUS_COPROCESSOR_ADDRESS,
+  };
+  const rIdentitySZero = `0x01${"00".repeat(63)}`;
+  await assert.rejects(
+    () =>
+      chain.writeContract({
+        from: accounts.agent.address,
+        to: contracts.vault.address,
+        abi: contracts.vault.abi,
+        functionName: "settleX402Payment",
+        args: [
+          weakKeyMandate,
+          rIdentitySZero,
+          identityPubkey,
+          {
+            paymentNonce: keccak256(stringToHex("weak-identity-pk-nonce")),
+            provider: accounts.trustedProvider,
+            amount: 500_000n,
+            resourceHash: keccak256(stringToHex("/weak-pk")),
+            expectedPayloadHash: zeroHash,
+            categoryHash: capabilities.capMarketData,
+            merkleProof: allowlist.getProof(accounts.trustedProvider, capabilities.capMarketData),
+            forceEscrow: false,
+          },
+        ],
+      }),
+    (err) => err.errorName === "InvalidMandateSignature",
+  );
+
+  // 6F. resolveDispute MUST revert when paused or after emergencyExitAave; emergencyRecoverEscrow recovers locked USDC cleanly
+  const escTx = await chain.writeContract({
+    from: accounts.agent.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "settleX402Payment",
+    args: [
+      honestMandate,
+      honestSig,
+      "0x",
+      {
+        paymentNonce: keccak256(stringToHex("escrow-emergency-check")),
+        provider: accounts.trustedProvider,
+        amount: 6_000_000n,
+        resourceHash: keccak256(stringToHex("/escrow/emergency")),
+        expectedPayloadHash: sha256Hex("expected"),
+        categoryHash: capabilities.capMarketData,
+        merkleProof: allowlist.getProof(accounts.trustedProvider, capabilities.capMarketData),
+        forceEscrow: true,
+      },
+    ],
+  });
+  const escrowId = escTx.result;
+  await chain.writeContract({
+    from: accounts.agent.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "raiseDispute",
+    args: [escrowId, sha256Hex("tampered"), "MISMATCH"],
+  });
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "setPaused",
+    args: [true],
+  });
+  await assert.rejects(
+    () =>
+      chain.writeContract({
+        from: accounts.arbitrator.address,
+        to: contracts.vault.address,
+        abi: contracts.vault.abi,
+        functionName: "resolveDispute",
+        args: [escrowId, true],
+      }),
+    (err) => err.errorName === "VaultPaused",
+  );
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "emergencyExitAave",
+    args: [accounts.owner.address],
+  });
+  await assert.rejects(
+    () =>
+      chain.writeContract({
+        from: accounts.owner.address,
+        to: contracts.vault.address,
+        abi: contracts.vault.abi,
+        functionName: "setPaused",
+        args: [false],
+      }),
+    (err) => err.errorName === "VaultEmergencyExited",
+  );
+  const ownerBalBeforeRecover = await chain.readContract({
+    to: contracts.usdc.address,
+    abi: contracts.usdc.abi,
+    functionName: "balanceOf",
+    args: [accounts.owner.address],
+  });
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: contracts.vault.address,
+    abi: contracts.vault.abi,
+    functionName: "emergencyRecoverEscrow",
+    args: [escrowId, accounts.owner.address],
+  });
+  const ownerBalAfterRecover = await chain.readContract({
+    to: contracts.usdc.address,
+    abi: contracts.usdc.abi,
+    functionName: "balanceOf",
+    args: [accounts.owner.address],
+  });
+  assert.equal(ownerBalAfterRecover - ownerBalBeforeRecover, 6_000_000n);
+  console.log("[red-team-pocs] 6/6 CRITICAL-2 & Stylus 8-torsion security PoCs verified PASS");
+});

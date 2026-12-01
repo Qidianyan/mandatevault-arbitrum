@@ -16,7 +16,7 @@
     "test:fuzz": "node --test test/vault.fuzz.test.mjs",
     "test:sdk": "node --import tsx --test test/sdk.x402.test.mjs",
     "test:py": "python3 -m unittest discover -s test -p 'python_sdk_test.py' -v",
-    "test:stylus": "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test --manifest-path stylus_verifier/Cargo.toml",
+    "test:stylus": "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test --manifest-path stylus_verifier/Cargo.toml && PATH=\"$HOME/.cargo/bin:$PATH\" cargo build --manifest-path stylus_verifier/Cargo.toml --target wasm32-unknown-unknown --release --features stylus-wasm",
     "test:ui": "node --test test/ui_color_and_anti_fraud.test.mjs",
     "test:all": "npm run compile && npm run test:contracts && npm run test:fuzz && npm run test:stylus && npm run test:sdk && npm run test:py && npm run test:ui",
     "serve:gateway": "node --import tsx sdk/typescript/gateway.ts",

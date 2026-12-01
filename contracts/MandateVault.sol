@@ -66,6 +66,9 @@ contract MandateVault {
     error DisputeWindowExpired(uint256 escrowId, uint64 unlockAt, uint64 currentTimestamp);
     error DisputeTimelockActive(uint256 escrowId, uint64 unlockAt, uint64 currentTimestamp);
     error ReentrancyDetected();
+    error VaultEmergencyExited();
+    error CapExceedsUint192(uint256 provided);
+    error InvalidDisputeWindow(uint64 windowSeconds);
 
     // -------------------------------------------------------------------------
     // Data Structures
@@ -163,6 +166,9 @@ contract MandateVault {
     event VerifierApprovalUpdated(address indexed verifier, bool approved);
     event DelegatedAuthorizerUpdated(address indexed authorizer, bool authorized);
     event VaultPauseUpdated(bool paused);
+    event EmergencyEscrowRecovered(uint256 indexed escrowId, address indexed recipient, uint256 amountUsdc);
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     // -------------------------------------------------------------------------
     // Immutables & State Variables
@@ -174,11 +180,13 @@ contract MandateVault {
     bytes32 private immutable _initialDomainSeparator;
 
     address public owner;
+    address public pendingOwner;
     address public arbitrator;
     address public erc8004Registry;
     address public defaultVerifier;
 
     bool public paused;
+    bool public emergencyExited;
     uint256 private _reentrancyLock = 1;
 
     uint256 public principalDeposited;
@@ -231,6 +239,9 @@ contract MandateVault {
         if (erc8004Registry_ == address(0) || defaultVerifier_ == address(0)) {
             revert InvalidZeroAddress();
         }
+        if (globalMaxRolling24h_ > type(uint192).max) {
+            revert CapExceedsUint192(globalMaxRolling24h_);
+        }
         owner = owner_ == address(0) ? msg.sender : owner_;
         arbitrator = owner;
         usdc = usdc_ == address(0) ? ARBITRUM_ONE_USDC : usdc_;
@@ -256,6 +267,7 @@ contract MandateVault {
     /// @notice Deposits USDC and immediately supplies 100% into Arbitrum Aave V3 Pool to earn real `aArbUSDCn` yield.
     function deposit(uint256 amount) external nonReentrant {
         if (paused) revert VaultPaused();
+        if (emergencyExited) revert VaultEmergencyExited();
         if (amount == 0) revert InvalidAmount();
 
         principalDeposited += amount;
@@ -301,6 +313,7 @@ contract MandateVault {
     function emergencyExitAave(address recipient) external onlyOwner nonReentrant returns (uint256 totalRecovered) {
         if (recipient == address(0)) revert InvalidZeroAddress();
         paused = true;
+        emergencyExited = true;
         emit VaultPauseUpdated(true);
 
         uint256 aBalance = IERC20(aToken).balanceOf(address(this));
@@ -372,12 +385,15 @@ contract MandateVault {
         }
 
         // 5. Enforce True Rolling 24-Hour Sliding Window Caps (Anti-Sybil Split-Order Attack)
+        //    Tx-count bounding (`maxWindowTxCount`) is strictly isolated per mandateId so one low-value
+        //    mandate executing 256 micro-txs ($0.0256 total) can never DoS unrelated mandates via `_globalWindow`.
         uint256 newMandateWindowSpend = _recordRollingSpend(
             _mandateWindows[mandate.mandateId],
             req.amount,
-            mandate.maxRolling24h
+            mandate.maxRolling24h,
+            maxWindowTxCount
         );
-        _recordRollingSpend(_globalWindow, req.amount, globalMaxRolling24h);
+        _recordRollingSpend(_globalWindow, req.amount, globalMaxRolling24h, type(uint256).max);
 
         // 6. Enforce Principal Sufficiency (Accrued Yield Is Strictly Ring-Fenced for Vault Owner)
         if (req.amount > principalDeposited) {
@@ -392,6 +408,7 @@ contract MandateVault {
 
         if (routeToEscrow) {
             uint64 windowSec = mandate.disputeWindowSeconds == 0 ? 900 : mandate.disputeWindowSeconds;
+            if (windowSec > 30 days) revert InvalidDisputeWindow(windowSec);
             uint64 unlockAt = nowTs + windowSec;
             escrowId = ++escrowCount;
             totalEscrowedUsdc += req.amount;
@@ -457,11 +474,13 @@ contract MandateVault {
     /// @notice Resolves a frozen dispute. If `refundToVault == true`, re-supplies principal directly into Aave V3
     ///         so capital resumes earning yield immediately, and slashes the provider's ERC-8004 reputation.
     function resolveDispute(uint256 escrowId, bool refundToVault) external nonReentrant {
+        if (paused) revert VaultPaused();
         if (msg.sender != owner && msg.sender != arbitrator) revert UnauthorizedCaller(msg.sender);
 
         EscrowRecord storage esc = escrows[escrowId];
         if (esc.status == EscrowStatus.None) revert EscrowNotFound(escrowId);
         if (esc.status != EscrowStatus.Disputed) revert InvalidEscrowState(escrowId, esc.status);
+        if (refundToVault && emergencyExited) revert VaultEmergencyExited();
 
         uint256 amount = esc.amount;
         totalEscrowedUsdc -= amount;
@@ -484,6 +503,26 @@ contract MandateVault {
         }
 
         emit DisputeResolved(escrowId, refundToVault, amount);
+    }
+
+    /// @notice Recovers USDC held in an active Locked or Disputed escrow directly to `recipient` after `emergencyExitAave`
+    ///         without re-supplying into Aave V3.
+    function emergencyRecoverEscrow(uint256 escrowId, address recipient) external onlyOwner nonReentrant {
+        if (!emergencyExited) revert VaultPaused();
+        if (recipient == address(0)) revert InvalidZeroAddress();
+
+        EscrowRecord storage esc = escrows[escrowId];
+        if (esc.status == EscrowStatus.None) revert EscrowNotFound(escrowId);
+        if (esc.status != EscrowStatus.Locked && esc.status != EscrowStatus.Disputed) {
+            revert InvalidEscrowState(escrowId, esc.status);
+        }
+
+        uint256 amount = esc.amount;
+        esc.status = EscrowStatus.Refunded;
+        totalEscrowedUsdc -= amount;
+        SafeTransferLib.safeTransfer(usdc, recipient, amount);
+
+        emit EmergencyEscrowRecovered(escrowId, recipient, amount);
     }
 
     /// @notice Releases an unchallenged escrow to the service provider once `disputeWindowSeconds` has elapsed.
@@ -541,12 +580,28 @@ contract MandateVault {
 
     function setGlobalMaxRolling24h(uint256 newCap) external onlyOwner {
         if (newCap == 0) revert InvalidAmount();
+        if (newCap > type(uint192).max) revert CapExceedsUint192(newCap);
         globalMaxRolling24h = newCap;
     }
 
     function setPaused(bool paused_) external onlyOwner {
+        if (!paused_ && emergencyExited) revert VaultEmergencyExited();
         paused = paused_;
         emit VaultPauseUpdated(paused_);
+    }
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        if (newOwner == address(0)) revert InvalidZeroAddress();
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner) revert UnauthorizedCaller(msg.sender);
+        address prev = owner;
+        owner = pendingOwner;
+        pendingOwner = address(0);
+        emit OwnershipTransferred(prev, owner);
     }
 
     // -------------------------------------------------------------------------
@@ -629,8 +684,10 @@ contract MandateVault {
     function _recordRollingSpend(
         RollingWindow storage win,
         uint256 amount,
-        uint256 cap
+        uint256 cap,
+        uint256 txCountLimit
     ) private returns (uint256 newActiveSpend) {
+        if (amount > type(uint192).max) revert InvalidAmount();
         uint256 len = win.entries.length;
         uint64 h = win.head;
         uint192 activeSum = win.activeSum;
@@ -650,8 +707,8 @@ contract MandateVault {
         win.head = h;
 
         uint256 activeCount = len - h;
-        if (activeCount >= maxWindowTxCount) {
-            revert RollingWindowTxCountExceeded(activeCount, maxWindowTxCount);
+        if (txCountLimit != type(uint256).max && activeCount >= txCountLimit) {
+            revert RollingWindowTxCountExceeded(activeCount, txCountLimit);
         }
 
         newActiveSpend = uint256(activeSum) + amount;
@@ -661,9 +718,14 @@ contract MandateVault {
                 : uint64(nowTs + ROLLING_WINDOW_SECONDS);
             revert Rolling24hWindowCapExceeded(newActiveSpend, cap, oldestExpiry);
         }
+        if (newActiveSpend > type(uint192).max) revert CapExceedsUint192(newActiveSpend);
 
         win.activeSum = uint192(newActiveSpend);
-        win.entries.push(SpendEntry({timestamp: uint64(nowTs), amount: uint192(amount)}));
+        if (txCountLimit == type(uint256).max && len > h && win.entries[len - 1].timestamp == nowTs) {
+            win.entries[len - 1].amount += uint192(amount);
+        } else {
+            win.entries.push(SpendEntry({timestamp: uint64(nowTs), amount: uint192(amount)}));
+        }
     }
 
     function _inspectWindow(RollingWindow storage win)

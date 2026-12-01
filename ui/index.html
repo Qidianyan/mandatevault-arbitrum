@@ -68,12 +68,12 @@
       <div class="kpi-grid">
         <div class="kpi-card">
           <span class="k-label">ACTIVE VAULT PRINCIPAL</span>
-          <div class="kpi-val mono" id="vaultPrincipal">1,000.000000 <small>USDC</small></div>
+          <div class="kpi-val mono" id="vaultPrincipal">-- <small>USDC</small></div>
           <span class="k-sub">Supplied into Aave V3 Pool <code>0x794a...14aD</code></span>
         </div>
         <div class="kpi-card kpi-gold">
           <span class="k-label">OWNER RING-FENCED YIELD</span>
-          <div class="kpi-val mono text-sage" id="ownerYield">+2.500521 <small>aArbUSDCn</small></div>
+          <div class="kpi-val mono text-sage" id="ownerYield">-- <small>aArbUSDCn</small></div>
           <span class="k-sub">Strictly inaccessible to AI Agent x402 calls</span>
         </div>
         <div class="kpi-card">
@@ -83,7 +83,7 @@
         </div>
         <div class="kpi-card">
           <span class="k-label">DISPUTE ESCROW LOCKED</span>
-          <div class="kpi-val mono" id="escrowLocked">0.000000 <small>USDC</small></div>
+          <div class="kpi-val mono" id="escrowLocked">-- <small>USDC</small></div>
           <span class="k-sub">Optimistic SHA-256 payload timelock</span>
         </div>
       </div>
@@ -98,12 +98,12 @@
         </div>
         <div class="window-meta mono">
           <span id="activeWindowTxCount">0 active window txs</span>
-          <span>Anti-Sybil Split-Order Enforced</span>
+          <span>Per-Mandate Isolated Anti-Sybil</span>
         </div>
       </div>
 
       <form class="mandate-form" id="mandateForm">
-        <div class="section-caption">EIP-712 / Session-Key AP2 Mandate Envelope</div>
+        <div class="section-caption">EIP-712 / ZeroDev ERC-7579 Session Mandate</div>
         <div class="field-row">
           <label for="inputMaxPerTx">Max Per Tx (USDC)</label>
           <input id="inputMaxPerTx" type="number" step="0.5" min="0.5" value="10.00" class="mono" />
@@ -124,12 +124,15 @@
           <label for="selectVerifier">IMandateVerifier Track</label>
           <select id="selectVerifier" class="mono">
             <option value="eip712">Track A · Eip712MandateVerifier (Arbitrum One)</option>
-            <option value="stylus">Track B · Stylus Ed25519 WASM (Sepolia Coprocessor)</option>
+            <option value="stylus">Track B · Stylus Ed25519 WASM (Local vm_hooks)</option>
           </select>
         </div>
-        <button type="submit" class="btn-primary-gold" id="bindMandateBtn">Re-Compute &amp; Bind EIP-712 Mandate</button>
+        <button type="submit" class="btn-primary-gold" id="bindMandateBtn">Sign &amp; Bind Live Mandate (EIP-712 / Stylus)</button>
         <div class="digest-readout mono" id="mandateDigestBox">
-          Digest: 0x9f84b7d2...
+          Waiting for local EVM gateway signature binding...
+        </div>
+        <div class="digest-readout mono" id="zeroDevStatusReadout">
+          ZeroDev ERC-7579 Validator: Waiting for gateway...
         </div>
       </form>
     </section>
@@ -179,6 +182,15 @@
           <strong>4. Corrupted Payload SHA-256 Mismatch &amp; Aave Re-Supply</strong>
           <p>Order &ge; 5 USDC enters <code>DisputeEscrow</code>. Delivered dataset fails SHA-256 check &rarr; <code>raiseDispute()</code> + <code>resolveDispute(true)</code> re-supplies 6 USDC to Aave V3 &amp; slashes provider <code>-1,500 bps</code>.</p>
         </button>
+
+        <button type="button" class="scenario-btn" data-scenario="zerodev_erc7579_userop" id="btnScenarioZeroDev">
+          <div class="scenario-top">
+            <span class="badge badge-sage">ZERODEV ERC-7579 · AA</span>
+            <span class="mono amount-tag">0.50 USDC</span>
+          </div>
+          <strong>5. ZeroDev Kernel v3.1 Session-Key UserOp + ERC-1271 Shield</strong>
+          <p>Executes ERC-4337 <code>PackedUserOperation</code> via <code>ZeroDevMandateValidator</code> and verifies live on-chain that arbitrary Permit2 ERC-1271 session signing returns <code>0xffffffff</code>.</p>
+        </button>
       </div>
 
       <div class="verification-banner">
@@ -187,12 +199,12 @@
           <strong class="mono text-gold">10,000 / 10,000 PASS</strong>
         </div>
         <div class="v-stat">
-          <span class="k-label">ADVERSARIAL VECTORS</span>
-          <strong class="mono text-sage">200 / 200 BLOCKED</strong>
+          <span class="k-label">CONTRACT &amp; ZERODEV SUITE</span>
+          <strong class="mono text-sage">12 / 12 PASS (222+ VECTORS)</strong>
         </div>
         <div class="v-stat">
-          <span class="k-label">UNAUTHORIZED LOSS</span>
-          <strong class="mono">0.000000 USDC</strong>
+          <span class="k-label">DISPUTE FUZZ REFUNDS</span>
+          <strong class="mono">167 REFUNDS · 0 DRIFT</strong>
         </div>
       </div>
     </section>
@@ -237,8 +249,16 @@
             <a href="https://arbiscan.io/address/0x724dc807b04555b71ed48a6896b6F41593b8C637" target="_blank" rel="noopener noreferrer">0x724dc807...8C637 ↗</a>
           </li>
           <li>
-            <span>Stylus Oct-2026 Dual-Track Mode</span>
+            <span>Stylus Dual-Track Verifier</span>
             <span class="text-gold">IMandateVerifier (0xf45d01ce)</span>
+          </li>
+          <li>
+            <span>ZeroDev AA Module Type 1</span>
+            <span class="text-sage">ZeroDevMandateValidator (ERC-7579)</span>
+          </li>
+          <li>
+            <span>ERC-1271 Session Key Shield</span>
+            <span class="text-gold">Disabled &rarr; 0xffffffff</span>
           </li>
         </ul>
       </div>
@@ -263,14 +283,14 @@
 
         <div class="kpi-grid">
           <div class="kpi-card kpi-gold">
-            <span class="k-label">STYLUS ED25519 VERIFY GAS</span>
-            <div class="kpi-val mono text-sage">~24,800 <small>gas eq.</small></div>
-            <span class="k-sub">95.1% reduction vs ~510,000 pure EVM Ed25519 gas</span>
+            <span class="k-label">STYLUS ED25519 GAS (EST. BENCHMARK)</span>
+            <div class="kpi-val mono text-sage">~24,800 <small>est. gas</small></div>
+            <span class="k-sub">Analytical WASM est. vs ~510k pure EVM · Local vm_hooks harness (not yet deployed on Arb Sepolia)</span>
           </div>
           <div class="kpi-card">
-            <span class="k-label">COMPILED RUST WASM / BIN</span>
-            <div class="kpi-val mono text-gold">16.0 KB <small>opt-level="z"</small></div>
-            <span class="k-sub">Zero external bloat · FIPS-202 Keccak + RFC 8032</span>
+            <span class="k-label">COMPILED WASM32 RELEASE ARTIFACT</span>
+            <div class="kpi-val mono text-gold" id="stylusWasmSizeVal">33,340 B <small>(12,490 B Brotli)</small></div>
+            <span class="k-sub">wasm32-unknown-unknown · opt-level="z" · RFC 8032 + 8-torsion check</span>
           </div>
         </div>
 
@@ -279,9 +299,9 @@
             <tr>
               <th>Verifier Track</th>
               <th>Curve / Scheme</th>
-              <th>Target Chain</th>
+              <th>Execution Target</th>
               <th>ABI Selector</th>
-              <th>Status</th>
+              <th>Verification Status</th>
             </tr>
           </thead>
           <tbody>
@@ -290,24 +310,31 @@
               <td>secp256k1 (EIP-2 Low-S)</td>
               <td>Arbitrum One (42161)</td>
               <td>0xf45d01ce</td>
-              <td><span class="badge badge-sage">MAINNET ACTIVE</span></td>
+              <td><span class="badge badge-sage">EVM COMPILED · TESTED</span></td>
             </tr>
             <tr>
-              <td>Track B · stylus_verifier (Rust WASM)</td>
+              <td>Track B · stylus_verifier (.wasm)</td>
               <td>Curve25519 / RFC 8032</td>
-              <td>Arb Sepolia (421614)</td>
+              <td>wasm32-unknown-unknown</td>
               <td>0xf45d01ce</td>
-              <td><span class="badge badge-gold">6/6 VECTORS PASS</span></td>
+              <td><span class="badge badge-gold">LOCAL VM_HOOKS · 7/7 PASS</span></td>
+            </tr>
+            <tr>
+              <td>AA Gate · ZeroDevMandateValidator.sol</td>
+              <td>ERC-7579 Type 1 / ERC-4337</td>
+              <td>Kernel v3.1 / EIP-7702</td>
+              <td>validateUserOp</td>
+              <td><span class="badge badge-sage">ERC-1271 0xffffffff LOCKED</span></td>
             </tr>
           </tbody>
         </table>
 
         <div class="code-card mono">
-          <div class="section-caption">Cross-VM Solidity &rarr; Rust Stylus Call Trace (Verified on @ethereumjs/evm)</div>
+          <div class="section-caption">Cross-VM Solidity &rarr; Compiled wasm32 Stylus Call Trace (Local @ethereumjs/evm + Node WebAssembly vm_hooks)</div>
           <pre>MandateVault.settleX402Payment(mandate, ed25519Sig64, pubkey32, req)
   ├─► IMandateVerifier(0x0000...579105).verifyMandate(digest, sig, pubkey)
-  │     ├─► stylus_verifier::dispatch_evm_calldata(selector = 0xf45d01ce)
-  │     ├─► ed25519_verify: [8][S]B == [8]R + [8][k]A  (S &lt; L canonical enforced)
+  │     ├─► mandate_vault_stylus_verifier.wasm::user_entrypoint (vm_hooks)
+  │     ├─► ed25519_verify: rejects [8]A==Id &amp; [8]R==Id, verifies [8][S]B == [8]R + [8][k]A
   │     └─► derive_authorizer_address(keccak256(pubkey32)[12..32]) -&gt; VALID
   └─► IAaveV3Pool.withdraw(USDC, 1_250_000, provider) -&gt; ATOMIC SETTLEMENT</pre>
         </div>
@@ -412,28 +439,33 @@
           <tbody>
             <tr>
               <td>Atomic Direct Settlements</td>
-              <td class="text-sage">2,607</td>
+              <td class="text-sage">1,462</td>
               <td>Exact principal withdrawn; Owner aArbUSDCn yield untouched</td>
             </tr>
             <tr>
-              <td>Escrow Locks &amp; Timelock Releases</td>
-              <td class="text-gold">800 / 399</td>
+              <td>Escrow Locks / Timelock Releases</td>
+              <td class="text-gold">412 / 243</td>
               <td>DisputeTimelockActive enforced prior to unlockAt</td>
             </tr>
             <tr>
+              <td>Dispute Refunds Re-Supplied to Aave</td>
+              <td class="text-sage">167</td>
+              <td>raiseDispute + resolveDispute(true) restores principal &amp; 0.000000 USDC drift</td>
+            </tr>
+            <tr>
               <td>Over-Per-Tx Cap Reverts</td>
-              <td class="text-crimson">3,602</td>
+              <td class="text-crimson">3,647</td>
               <td>100% PerTxCapExceeded deterministic rollback</td>
             </tr>
             <tr>
               <td>24h Sliding Window Overflow Reverts</td>
-              <td class="text-crimson">115</td>
-              <td>Active 86,400s sum never exceeds maxRolling24h or 120 USDC global cap</td>
+              <td class="text-crimson">1,613</td>
+              <td>Active 86,400s sum never exceeds mandate or 120 USDC global cap</td>
             </tr>
             <tr>
-              <td>Forged Sig / Phishing / Nonce Replay</td>
-              <td class="text-crimson">2,477</td>
-              <td>100% InvalidMandateSignature / UnauthorizedProvider / Replay revert</td>
+              <td>Auth / Provider / Replay &amp; Dust Reverts</td>
+              <td class="text-crimson">2,456</td>
+              <td>1,053 sig/caller + 260 provider/rep + 1,143 replay/dust deterministically reverted</td>
             </tr>
           </tbody>
         </table>
@@ -441,10 +473,10 @@
 
       <div class="panel">
         <div class="panel-header">
-          <span class="step-index">200x</span>
+          <span class="step-index">200+</span>
           <div>
-            <h2>200 Adversarial Red-Team Attack Replay Matrix (100.00% Blocked)</h2>
-            <p>Upgraded from 94.8% Web2 software guardrails to 100.0% cryptographic EVM determinism</p>
+            <h2>200+ Red-Team &amp; ZeroDev Security PoC Matrix (100.00% Blocked)</h2>
+            <p>Cryptographic EVM enforcement across MandateVault, ZeroDev ERC-7579 &amp; Stylus WASM</p>
           </div>
         </div>
 
@@ -453,7 +485,7 @@
             <tr>
               <th>Attack Vector Category</th>
               <th>Vectors</th>
-              <th>Solidity Custom Error</th>
+              <th>Solidity / Rust Defense</th>
               <th>Leak</th>
             </tr>
           </thead>
@@ -483,9 +515,9 @@
               <td class="text-sage">$0.00</td>
             </tr>
             <tr>
-              <td>E · Forged Signers &amp; EIP-2 High-S Malleability</td>
-              <td>30 / 30</td>
-              <td>InvalidMandateSignature</td>
+              <td>E · Forged Signers, High-S, Permit2 ERC-1271 &amp; 8-Torsion</td>
+              <td>30+ / 30+</td>
+              <td>InvalidMandateSignature / ERC1271 0xffffffff / [8]A!=Id</td>
               <td class="text-sage">$0.00</td>
             </tr>
           </tbody>
@@ -493,10 +525,10 @@
 
         <div class="code-card mono">
           <div class="section-caption">Verified CLI Suite Summary (`npm run test:all`)</div>
-          <pre>✔ Contracts &amp; 200 Red-Team Suite : 5/5 PASS  (0.000000 USDC unauthorized loss)
-✔ 10,000-Run EVM Fuzz Invariants : 1/1 PASS  (5/5 formal invariants intact)
-✔ Rust Stylus RFC 8032 Verifier  : 6/6 PASS  (IETF vectors + ABI dispatch)
-✔ TypeScript &amp; Python x402 SDKs  : 5/5 PASS  (Live https://arb1.arbitrum.io/rpc)</pre>
+          <pre>✔ Contracts, Red-Team &amp; ZeroDev Suite : 12/12 PASS (0.000000 USDC loss, ERC-1271 0xffffffff)
+✔ 10,000-Run EVM Fuzz Invariants     :  1/1 PASS  (167 dispute refunds + 243 releases, 0 drift)
+✔ Rust Stylus wasm32 + Ed25519 Suite  :  7/7 PASS  (33,340 B raw / 12,490 B Brotli + 8-torsion)
+✔ TypeScript &amp; Python x402 SDKs + UI  :  9/9 PASS  (Live arb1.arbitrum.io RPC + 5-scenario E2E)</pre>
         </div>
       </div>
     </div>
@@ -515,14 +547,19 @@
         </div>
 
         <div class="code-card mono">
-          <div class="section-caption">TypeScript SDK · @mandatevault/arbitrum-protocol</div>
+          <div class="section-caption">TypeScript SDK + ZeroDev ERC-7579 UserOp · @mandatevault/arbitrum-protocol</div>
           <pre>const agent = createMandateAgent({
   agentAddress, vaultAddress, mandate, mandateSignature, settleOnChain,
   onPayloadMismatchDispute: ({ escrowId, observedPayloadHash, reason }) =&gt;
     vault.write.raiseDispute([escrowId, observedPayloadHash, reason]),
 });
 
-// Automatically intercepts HTTP 402 -&gt; settles on Arbitrum One -&gt; verifies SHA-256!
+// ZeroDev Kernel v3.1 ERC-7579 Session-Key PackedUserOperation builder:
+const { userOp, userOpHash } = await buildSettleX402UserOp({
+  smartAccount: kernelAddress, nonce, vaultAddress, sessionPrivateKey,
+  userOpHash, mandate, mandateSignature, request,
+});
+// Automatically intercepts HTTP 402 -&gt; settles on Arbitrum -&gt; verifies SHA-256!
 const { response, proof } = await agent.fetch("https://api.provider.io/api/x402/market-feed");</pre>
         </div>
 
@@ -553,9 +590,9 @@ result = agent.request("https://api.provider.io/api/x402/market-feed")
             <span class="k-sub">~158,400 gas @ 0.02 gwei on Arbitrum One</span>
           </div>
           <div class="kpi-card">
-            <span class="k-label">MANDATEVAULT RUNTIME SIZE</span>
-            <div class="kpi-val mono text-sage">14,591 <small>Bytes</small></div>
-            <span class="k-sub">Solidity 0.8.28 viaIR · Ready for Arbiscan Verify</span>
+            <span class="k-label">COMPILED RUNTIME BYTECODE</span>
+            <div class="kpi-val mono text-sage">15,883 <small>B Vault</small></div>
+            <span class="k-sub">ZeroDevMandateValidator: 9,715 B · Solidity 0.8.28 viaIR</span>
           </div>
         </div>
 

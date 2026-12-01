@@ -3,6 +3,18 @@ import type { PrivateKeyAccount } from "viem/accounts";
 
 export const ARBITRUM_ONE_CHAIN_ID: number;
 export const STYLUS_COPROCESSOR_ADDRESS: Address;
+export const LOCAL_HOST_WASM_GAS_BUDGET: bigint;
+
+export interface StylusWasmBuildInfo {
+  wasmPath: string;
+  rawBytes: number;
+  brotliBytes: number;
+  target: string;
+  entrypoint: string;
+  deployedOnSepolia: boolean;
+}
+
+export declare function getStylusWasmBuildInfo(): StylusWasmBuildInfo;
 
 export interface DeployedContractHandle {
   address: Address;
@@ -18,10 +30,22 @@ export interface WriteContractResult {
 }
 
 export declare class ArbitrumLocalEvm {
+  static create(opts?: {
+    chainId?: number | bigint;
+    enableStylusPrecompile?: boolean;
+    initialTimestamp?: bigint;
+  }): Promise<ArbitrumLocalEvm>;
   timestamp: bigint;
   blockNumber: bigint;
   advanceTime(seconds: number | bigint): void;
   setTimestamp(newTs: number | bigint): void;
+  fundEth(addressHex: Address, wei?: bigint): Promise<void>;
+  deployContract(params: {
+    from: Address;
+    artifactName: string;
+    args?: readonly unknown[];
+    gasLimit?: bigint;
+  }): Promise<DeployedContractHandle>;
   writeContract(params: {
     from: Address;
     to: Address;

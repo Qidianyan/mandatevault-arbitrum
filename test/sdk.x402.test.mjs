@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { keccak256, stringToHex, zeroAddress } from "viem";
-import { startX402GatewayServer } from "../sdk/typescript/gateway.ts";
+import { ARBITRUM_ONE_USDC as DEPLOY_ARB1_USDC, assertNetworkAddressSafety } from "../scripts/deploy-arbitrum.mjs";
+import { createStandaloneGatewayRuntime, startX402GatewayServer } from "../sdk/typescript/gateway.ts";
 import {
   ARBITRUM_ONE_AAVE_V3_POOL,
   ARBITRUM_ONE_CHAIN_ID,
@@ -145,5 +146,114 @@ test("2. Live Arbitrum One RPC (`https://arb1.arbitrum.io/rpc`) Telemetry Verifi
   assert.ok(telemetry.aArbUsdcTotalSupplyUsdc > 1_000_000, `Live aArbUSDCn TVL=$${telemetry.aArbUsdcTotalSupplyUsdc}`);
   console.log(
     `[arb1-live] Block #${telemetry.blockNumber} | Gas=${telemetry.gasPriceGwei} gwei | aArbUSDCn APR=${telemetry.supplyAprPercent}% (APY=${telemetry.supplyApyPercent}%) | TVL=$${telemetry.aArbUsdcTotalSupplyUsdc.toLocaleString()}`,
+  );
+});
+
+test("3. End-to-End Gateway HTTP Flow: Bind EIP-712/Stylus Mandates + Chained Scenario 1 -> 2 -> 3 -> 4 -> 5 (ZeroDev ERC-7579)", async () => {
+  const runtime = await createStandaloneGatewayRuntime();
+  const gateway = await startX402GatewayServer({
+    port: 0,
+    context: {
+      vaultAddress: runtime.contracts.vault.address,
+      providerAddress: runtime.accounts.trustedProvider,
+      capMarketData: runtime.capabilities.capMarketData,
+      capCompute: runtime.capabilities.capCompute,
+      verifyNonceUsedOnChain: async (paymentNonce) => {
+        return Boolean(
+          await runtime.chain.readContract({
+            to: runtime.contracts.vault.address,
+            abi: runtime.contracts.vault.abi,
+            functionName: "usedPaymentNonces",
+            args: [paymentNonce],
+          }),
+        );
+      },
+      bindMandate: runtime.bindMandate,
+      runInteractiveScenario: runtime.runInteractiveScenario,
+      getVaultTelemetry: runtime.getVaultTelemetry,
+    },
+  });
+
+  try {
+    // 3A. Bind real EIP-712 mandate via POST /api/vault/bind-mandate
+    const bindResp = await fetch(`${gateway.baseUrl}/api/vault/bind-mandate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        maxPerTxUsdc: 10,
+        maxRolling24hUsdc: 50,
+        minRepBps: 8000,
+        escrowThresholdUsdc: 5,
+        verifierTrack: "eip712",
+      }),
+    });
+    assert.equal(bindResp.status, 200);
+    const bindData = await bindResp.json();
+    assert.equal(bindData.ok, true);
+    assert.equal(bindData.verifierScheme, "EIP712-SECP256K1-V1");
+    assert.ok(bindData.zeroDev?.validatorAddress);
+
+    // 3B. Run Scenarios 1 -> 2 -> 3 -> 4 -> 5 consecutively and assert ALL return HTTP 200 & real EVM state!
+    const expectedStatuses = [
+      ["normal_x402", "SETTLED_ATOMIC"],
+      ["prompt_injection_overcap", "DETERMINISTIC_REVERT"],
+      ["sybil_split_24h", "DETERMINISTIC_REVERT"],
+      ["escrow_dispute_refund", "DISPUTE_REFUNDED_TO_AAVE"],
+      ["zerodev_erc7579_userop", "ZERODEV_USEROP_SETTLED"],
+    ];
+
+    for (const [scenario, expectedStatus] of expectedStatuses) {
+      const resp = await fetch(`${gateway.baseUrl}/api/vault/simulate-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario }),
+      });
+      assert.equal(resp.status, 200, `Scenario ${scenario} MUST return HTTP 200 after previous scenarios`);
+      const body = await resp.json();
+      assert.equal(body.ok, true, `Scenario ${scenario} ok must be true`);
+      assert.equal(body.status, expectedStatus);
+      assert.ok(BigInt(body.gasUsed) > 0n, `Scenario ${scenario} must report real EVM gasUsed`);
+      if (scenario === "zerodev_erc7579_userop") {
+        assert.equal(body.erc1271Permit2Check, "0xffffffff", "ERC-1271 Permit2 session sign MUST be 0xffffffff");
+      }
+    }
+
+    // 3C. Re-bind using real wasm32 Stylus Ed25519 track & run Scenario 1 + Scenario 5 again!
+    const stylusBindResp = await fetch(`${gateway.baseUrl}/api/vault/bind-mandate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        maxPerTxUsdc: 10,
+        maxRolling24hUsdc: 50,
+        minRepBps: 8000,
+        escrowThresholdUsdc: 5,
+        verifierTrack: "stylus",
+      }),
+    });
+    assert.equal(stylusBindResp.status, 200);
+    const stylusBind = await stylusBindResp.json();
+    assert.equal(stylusBind.verifierScheme, "STYLUS-ED25519-AP2-V1");
+
+    const stylusZdResp = await fetch(`${gateway.baseUrl}/api/vault/simulate-action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scenario: "zerodev_erc7579_userop" }),
+    });
+    assert.equal(stylusZdResp.status, 200);
+    const stylusZdBody = await stylusZdResp.json();
+    assert.equal(stylusZdBody.ok, true);
+    assert.equal(stylusZdBody.status, "ZERODEV_USEROP_SETTLED");
+  } finally {
+    await gateway.close();
+  }
+});
+
+test("4. Deploy Script Sepolia Safety Guard Rejects Arbitrum One Mainnet Addresses", () => {
+  assert.throws(
+    () => assertNetworkAddressSafety(true, DEPLOY_ARB1_USDC, "0x0000000000000000000000000000000000001234"),
+    /Refusing to pass Arbitrum One mainnet addresses/,
+  );
+  assert.doesNotThrow(() =>
+    assertNetworkAddressSafety(true, "0x0000000000000000000000000000000000001111", "0x0000000000000000000000000000000000002222"),
   );
 });

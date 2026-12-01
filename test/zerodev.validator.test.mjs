@@ -16,6 +16,8 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
   ARBITRUM_ONE_CHAIN_ID,
   buildProviderAllowlistMerkleTree,
+  buildSettleX402UserOp,
+  encodeZeroDevSessionInit,
   sha256Hex,
   signAp2Mandate,
 } from "../sdk/typescript/index.ts";
@@ -427,36 +429,59 @@ test("2. End-to-End ZeroDev Kernel v3.1 UserOp Settlement -> Aave V3 Zero-Idle Y
     999_000_000n,
   );
 
-  // 2C. ERC-1271 isValidSignature -> isValidSignatureWithSender checks
-  const digest = keccak256(stringToHex("x402-erc1271-auth-challenge"));
-  const valid1271Sig = await sessionKey.sign({ hash: digest });
-  const malleable1271Sig = malleateSignature(valid1271Sig);
-  const attacker1271Sig = await accounts.attacker.sign({ hash: digest });
+  // 2C. [CRITICAL-1 Red-Team PoC] Arbitrary ERC-1271 session signing MUST be 100% disabled (0xffffffff)
+  // Prevents compromised AI session keys from signing Permit2, Seaport, CoW Swap, or EIP-2612 approvals.
+  const genericChallenge = keccak256(stringToHex("x402-erc1271-auth-challenge"));
+  const permit2SingleHash = keccak256(stringToHex("EIP712::Permit2::PermitSingle(USDC,uint160.max,attacker)"));
+  const seaportOrderHash = keccak256(stringToHex("EIP712::Seaport::OrderComponents(drainAllERC20)"));
+  const cowSwapOrderHash = keccak256(stringToHex("EIP712::GPv2Settlement::Order(sellToken=USDC,buyToken=0x0)"));
 
-  assert.equal(
-    await chain.readContract({ to: kernel.address, abi: kernel.abi, functionName: "isValidSignature", args: [digest, valid1271Sig] }),
-    ERC1271_MAGIC_VALUE,
-  );
-  assert.equal(
-    await chain.readContract({ to: kernel.address, abi: kernel.abi, functionName: "isValidSignature", args: [digest, malleable1271Sig] }),
-    ERC1271_INVALID,
-  );
-  assert.equal(
-    await chain.readContract({ to: kernel.address, abi: kernel.abi, functionName: "isValidSignature", args: [digest, attacker1271Sig] }),
-    ERC1271_INVALID,
-  );
+  for (const [label, digest] of [
+    ["genericChallenge", genericChallenge],
+    ["permit2PermitSingle", permit2SingleHash],
+    ["seaportOrder", seaportOrderHash],
+    ["cowSwapOrder", cowSwapOrderHash],
+  ]) {
+    const rawSessionSig = await sessionKey.sign({ hash: digest });
+    const eip191SessionSig = await sessionKey.signMessage({ message: { raw: digest } });
+    const malleableSig = malleateSignature(rawSessionSig);
 
-  // When vault is paused, ERC-1271 session key signature immediately returns ERC1271_INVALID
-  await chain.writeContract({ from: accounts.owner.address, to: contracts.vault.address, abi: contracts.vault.abi, functionName: "setPaused", args: [true] });
-  assert.equal(
-    await chain.readContract({ to: kernel.address, abi: kernel.abi, functionName: "isValidSignature", args: [digest, valid1271Sig] }),
-    ERC1271_INVALID,
-  );
-  await chain.writeContract({ from: accounts.owner.address, to: contracts.vault.address, abi: contracts.vault.abi, functionName: "setPaused", args: [false] });
-  assert.equal(
-    await chain.readContract({ to: kernel.address, abi: kernel.abi, functionName: "isValidSignature", args: [digest, valid1271Sig] }),
-    ERC1271_MAGIC_VALUE,
-  );
+    // Via Kernel.isValidSignature(hash, sig)
+    assert.equal(
+      await chain.readContract({ to: kernel.address, abi: kernel.abi, functionName: "isValidSignature", args: [digest, rawSessionSig] }),
+      ERC1271_INVALID,
+      `${label}: raw session sig MUST return 0xffffffff`,
+    );
+    assert.equal(
+      await chain.readContract({ to: kernel.address, abi: kernel.abi, functionName: "isValidSignature", args: [digest, eip191SessionSig] }),
+      ERC1271_INVALID,
+      `${label}: EIP-191 session sig MUST return 0xffffffff`,
+    );
+    assert.equal(
+      await chain.readContract({ to: kernel.address, abi: kernel.abi, functionName: "isValidSignature", args: [digest, malleableSig] }),
+      ERC1271_INVALID,
+      `${label}: malleable sig MUST return 0xffffffff`,
+    );
+
+    // Direct call to validator.isValidSignatureWithSender from Permit2/Seaport/MandateVault senders MUST also reject
+    for (const callerSender of [
+      "0x000000000022D473030F116dDEE9F6B43aC78BA3", // Canonical Permit2
+      "0x0000000000000068F116a894984e2DB1123eB395", // Canonical Seaport 1.6
+      contracts.vault.address,
+    ]) {
+      assert.equal(
+        await chain.readContract({
+          from: kernel.address,
+          to: validator.address,
+          abi: validator.abi,
+          functionName: "isValidSignatureWithSender",
+          args: [callerSender, digest, rawSessionSig],
+        }),
+        ERC1271_INVALID,
+        `${label} from sender ${callerSender} MUST return 0xffffffff`,
+      );
+    }
+  }
 });
 
 test("3. Live Rolling-24h Cap Sync Across UTC Midnight + Multi-Session Rotation/Revocation + Defensive Escrow Dispute", async () => {
@@ -771,15 +796,22 @@ test("4. Exhaustive ZeroDev / ERC-7579 Adversarial Attack Rejection Matrix (22 D
     (e) => e.errorName === "UnauthorizedProvider",
   );
 
-  // 16. Low-reputation ERC-8004 provider (even if added to allowlist!) -> InsufficientProviderReputation
+  // 16. Low-reputation ERC-8004 provider (even with open allowlist!) -> InsufficientProviderReputation
   const openSessionKey = privateKeyToAccount(generatePrivateKey());
+  const openMandate = { ...mandate, allowedProvidersRoot: zeroHash };
+  const openMandateSig = await signAp2Mandate({
+    ownerPrivateKey: accounts.ownerKey,
+    chainId: ARBITRUM_ONE_CHAIN_ID,
+    vaultAddress: contracts.vault.address,
+    mandate: openMandate,
+  });
   const regOpenData = encodeFunctionData({
     abi: validator.abi,
     functionName: "registerSessionKey",
     args: [{ ...defaultSessionConfig, sessionKey: openSessionKey.address, allowedProvidersRoot: zeroHash }],
   });
   await chain.writeContract({ from: accounts.owner.address, to: kernel.address, abi: kernel.abi, functionName: "executeOwnerCall", args: [validator.address, regOpenData] });
-  const lowRepInner = buildSettleCallData(contracts.vault.abi, mandate, mandateSignature, "0x", makeValidReq("low-rep", { provider: accounts.lowRepProvider, merkleProof: [] }));
+  const lowRepInner = buildSettleCallData(contracts.vault.abi, openMandate, openMandateSig, "0x", makeValidReq("low-rep", { provider: accounts.lowRepProvider, merkleProof: [] }));
   await assert.rejects(
     () => runViaEntryPoint(buildSingleExecCallData(kernel.abi, contracts.vault.address, 0n, lowRepInner), openSessionKey, null, "low-rep"),
     (e) => e.errorName === "InsufficientProviderReputation",
@@ -953,4 +985,144 @@ test("5. Full Trifecta Flow: ZeroDev Kernel v3.1 (ERC-7579) + Rust Stylus Ed2551
   console.log(
     `[zerodev-trifecta] PASS: Kernel v3.1 ERC-7579 -> ZeroDevMandateValidator -> Stylus Rust Ed25519 (0x...579105) -> Aave V3 (principal=${metrics[1]}, ownerYield=${metrics[2]}, rep=${provId.reputationBps} bps)`,
   );
+});
+
+test("6. Red-Team PoCs: Zero boundMandateId Rejected, Forged MandateSig Gas-Grief Blocked at validateUserOp, SDK UserOp Builder Parity", async () => {
+  const ctx = await deployZeroDevFixture({ initialPrincipalUsdc: 100_000_000n });
+  const { chain, accounts, capabilities, contracts, entryPoint, validator, kernel, allowlist, mandate, mandateSignature, defaultSessionConfig, sessionKey, sessionKeyPriv } = ctx;
+
+  // 1. Wildcard boundMandateId == bytes32(0) MUST be rejected during installation
+  await assert.rejects(
+    () =>
+      chain.writeContract({
+        from: accounts.owner.address,
+        to: kernel.address,
+        abi: kernel.abi,
+        functionName: "installModule",
+        args: [1n, validator.address, encodeZeroDevSessionInit({ ...defaultSessionConfig, boundMandateId: zeroHash })],
+      }),
+    (err) => err.errorName === "InvalidBoundMandateId",
+  );
+
+  // Install valid session policy using TypeScript SDK's encodeZeroDevSessionInit
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: kernel.address,
+    abi: kernel.abi,
+    functionName: "installModule",
+    args: [1n, validator.address, encodeZeroDevSessionInit(defaultSessionConfig)],
+  });
+
+  const proof = allowlist.getProof(accounts.trustedProvider, capabilities.capMarketData);
+
+  // 2. Forged mandateSignature inside UserOp MUST revert inside validateUserOp (anti bundler gas-griefing)
+  const forgedMandateSig = await signAp2Mandate({
+    ownerPrivateKey: accounts.attackerKey,
+    chainId: ARBITRUM_ONE_CHAIN_ID,
+    vaultAddress: contracts.vault.address,
+    mandate,
+  });
+  const forgedOp = await buildSettleX402UserOp({
+    smartAccount: kernel.address,
+    nonce: 1n,
+    vaultAddress: contracts.vault.address,
+    sessionPrivateKey: sessionKeyPriv,
+    userOpHash: keccak256(stringToHex("grief-forged-mandate-sig")),
+    mandate,
+    mandateSignature: forgedMandateSig,
+    request: {
+      paymentNonce: keccak256(stringToHex("grief-nonce-1")),
+      provider: accounts.trustedProvider,
+      amount: 500_000n,
+      resourceHash: keccak256(stringToHex("/grief")),
+      expectedPayloadHash: zeroHash,
+      categoryHash: capabilities.capMarketData,
+      merkleProof: proof,
+      forceEscrow: false,
+    },
+  });
+  await assert.rejects(
+    () =>
+      chain.readContract({
+        from: kernel.address,
+        to: validator.address,
+        abi: validator.abi,
+        functionName: "validateUserOp",
+        args: [forgedOp.userOp, forgedOp.userOpHash],
+      }),
+    (err) => err.message.includes("InvalidMandateSignatureInUserOp"),
+  );
+
+  // 3. Mismatched mandate.allowedProvidersRoot vs session.allowedProvidersRoot MUST revert in validateUserOp
+  const altTree = buildProviderAllowlistMerkleTree([{ provider: accounts.secondaryProvider, categoryHash: capabilities.capCompute }]);
+  const mismatchedMandate = { ...mandate, allowedProvidersRoot: altTree.root };
+  const mismatchedSig = await signAp2Mandate({
+    ownerPrivateKey: accounts.ownerKey,
+    chainId: ARBITRUM_ONE_CHAIN_ID,
+    vaultAddress: contracts.vault.address,
+    mandate: mismatchedMandate,
+  });
+  const mismatchOp = await buildSettleX402UserOp({
+    smartAccount: kernel.address,
+    nonce: 2n,
+    vaultAddress: contracts.vault.address,
+    sessionPrivateKey: sessionKeyPriv,
+    userOpHash: keccak256(stringToHex("mismatch-root-op")),
+    mandate: mismatchedMandate,
+    mandateSignature: mismatchedSig,
+    request: {
+      paymentNonce: keccak256(stringToHex("mismatch-root-nonce")),
+      provider: accounts.trustedProvider,
+      amount: 500_000n,
+      resourceHash: keccak256(stringToHex("/mismatch")),
+      expectedPayloadHash: zeroHash,
+      categoryHash: capabilities.capMarketData,
+      merkleProof: proof,
+      forceEscrow: false,
+    },
+  });
+  await assert.rejects(
+    () =>
+      chain.readContract({
+        from: kernel.address,
+        to: validator.address,
+        abi: validator.abi,
+        functionName: "validateUserOp",
+        args: [mismatchOp.userOp, mismatchOp.userOpHash],
+      }),
+    (err) => err.message.includes("MandateAllowlistRootMismatch"),
+  );
+
+  // 4. Valid SDK-built UserOp executes cleanly via EntryPoint v0.7
+  const cleanOp = await buildSettleX402UserOp({
+    smartAccount: kernel.address,
+    nonce: 3n,
+    vaultAddress: contracts.vault.address,
+    sessionPrivateKey: sessionKeyPriv,
+    userOpHash: keccak256(stringToHex("sdk-clean-userop")),
+    mandate,
+    mandateSignature,
+    request: {
+      paymentNonce: keccak256(stringToHex("sdk-clean-nonce")),
+      provider: accounts.trustedProvider,
+      amount: 300_000n,
+      resourceHash: keccak256(stringToHex("/sdk-clean")),
+      expectedPayloadHash: zeroHash,
+      categoryHash: capabilities.capMarketData,
+      merkleProof: proof,
+      forceEscrow: false,
+    },
+  });
+  await chain.writeContract({
+    from: accounts.owner.address,
+    to: entryPoint.address,
+    abi: entryPoint.abi,
+    functionName: "handleSingleOp",
+    args: [cleanOp.userOp, cleanOp.userOpHash],
+  });
+  assert.equal(
+    await chain.readContract({ to: contracts.usdc.address, abi: contracts.usdc.abi, functionName: "balanceOf", args: [accounts.trustedProvider] }),
+    300_000n,
+  );
+  assert.equal(cleanOp.sessionKeyAddress.toLowerCase(), sessionKey.address.toLowerCase());
 });

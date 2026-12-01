@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { Common, Hardfork, Mainnet, createCustomCommon } from "@ethereumjs/common";
 import { EVMError, createEVM } from "@ethereumjs/evm";
 import { Account, createAddressFromString } from "@ethereumjs/util";
@@ -24,8 +25,19 @@ const CODE_ROOT = path.resolve(__dirname, "..");
 const ARTIFACTS_DIR = path.join(CODE_ROOT, "artifacts");
 const STYLUS_MANIFEST = path.join(CODE_ROOT, "stylus_verifier", "Cargo.toml");
 const STYLUS_BIN_DEBUG = path.join(CODE_ROOT, "stylus_verifier", "target", "debug", "stylus_coprocessor_cli");
+const STYLUS_WASM_RELEASE = path.join(
+  CODE_ROOT,
+  "stylus_verifier",
+  "target",
+  "wasm32-unknown-unknown",
+  "release",
+  "mandate_vault_stylus_verifier.wasm",
+);
 const CARGO_BIN = process.env.CARGO_BIN || (fs.existsSync(path.join(os.homedir(), ".cargo", "bin", "cargo")) ? path.join(os.homedir(), ".cargo", "bin", "cargo") : "cargo");
 
+// Reference analytical Stylus WASM gas budget for local host WebAssembly vm_hooks harness
+// (NOT a live on-chain Arbitrum Sepolia ArbWasm transaction receipt).
+export const LOCAL_HOST_WASM_GAS_BUDGET = 24_800n;
 export const ARBITRUM_ONE_CHAIN_ID = 42161;
 export const STYLUS_COPROCESSOR_ADDRESS = getAddress("0x0000000000000000000000000000000000579105");
 
@@ -46,6 +58,74 @@ export function ensureStylusCoprocessorBinary() {
     stylusBinaryReady = true;
   }
   return STYLUS_BIN_DEBUG;
+}
+
+let cachedWasmInfo = null;
+export function ensureStylusWasmBinary() {
+  if (!cachedWasmInfo || !fs.existsSync(STYLUS_WASM_RELEASE)) {
+    if (!fs.existsSync(STYLUS_WASM_RELEASE)) {
+      execFileSync(
+        CARGO_BIN,
+        [
+          "build",
+          "--manifest-path",
+          STYLUS_MANIFEST,
+          "--target",
+          "wasm32-unknown-unknown",
+          "--release",
+          "--features",
+          "stylus-wasm",
+        ],
+        { stdio: "pipe" },
+      );
+    }
+    const wasmBytes = fs.readFileSync(STYLUS_WASM_RELEASE);
+    const brotliBytes = zlib.brotliCompressSync(wasmBytes).length;
+    cachedWasmInfo = {
+      wasmPath: STYLUS_WASM_RELEASE,
+      wasmBytes,
+      rawBytes: wasmBytes.length,
+      brotliBytes,
+      target: "wasm32-unknown-unknown",
+      entrypoint: "user_entrypoint",
+      deployedOnSepolia: false,
+    };
+  }
+  return cachedWasmInfo;
+}
+
+export function getStylusWasmBuildInfo() {
+  const info = ensureStylusWasmBinary();
+  return {
+    wasmPath: info.wasmPath,
+    rawBytes: info.rawBytes,
+    brotliBytes: info.brotliBytes,
+    target: info.target,
+    entrypoint: info.entrypoint,
+    deployedOnSepolia: info.deployedOnSepolia,
+  };
+}
+
+export function invokeCompiledStylusWasm(compiledModule, calldataBytes) {
+  let memory = null;
+  let resultBytes = new Uint8Array(0);
+  const instance = new WebAssembly.Instance(compiledModule, {
+    vm_hooks: {
+      read_args: (destPtr) => {
+        new Uint8Array(memory.buffer, destPtr, calldataBytes.length).set(calldataBytes);
+      },
+      write_result: (srcPtr, len) => {
+        resultBytes = new Uint8Array(memory.buffer.slice(srcPtr, srcPtr + len));
+      },
+      pay_for_memory_grow: () => {},
+    },
+  });
+  memory = instance.exports.memory;
+  const rc = instance.exports.user_entrypoint(calldataBytes.length);
+  if (rc !== 0) {
+    throw new Error(`Stylus user_entrypoint returned non-zero status ${rc}`);
+  }
+  return resultBytes;
 }
 
 export function signStylusEd25519Mandate(seed32Hex, digest32Hex) {
@@ -132,20 +212,20 @@ export class ArbitrumLocalEvm {
 
     const customPrecompiles = [];
     if (enableStylusPrecompile) {
-      ensureStylusCoprocessorBinary();
+      const { wasmBytes } = ensureStylusWasmBinary();
+      const compiledWasm = await WebAssembly.compile(wasmBytes);
       customPrecompiles.push({
         address: createAddressFromString(STYLUS_COPROCESSOR_ADDRESS),
         function: (input) => {
-          const calldataHex = bytesToHex(input.data);
           try {
-            const returnValue = invokeStylusCoprocessorCli(calldataHex);
+            const returnValue = invokeCompiledStylusWasm(compiledWasm, input.data);
             return {
-              executionGasUsed: 24_800n, // Measured Stylus WASM Ed25519 verification gas profile
+              executionGasUsed: LOCAL_HOST_WASM_GAS_BUDGET,
               returnValue,
             };
           } catch {
             return {
-              executionGasUsed: 24_800n,
+              executionGasUsed: LOCAL_HOST_WASM_GAS_BUDGET,
               returnValue: new Uint8Array(0),
               exceptionError: new EVMError("revert"),
             };

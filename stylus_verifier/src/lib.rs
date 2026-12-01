@@ -383,4 +383,58 @@ mod tests {
         let str_len = out[63] as usize;
         assert_eq!(&out[64..64 + str_len], VERIFIER_SCHEME.as_bytes());
     }
+
+    #[test]
+    fn test_identity_and_8_torsion_weak_keys_rejected() {
+        // Canonical Curve25519 identity point (0, 1) -> [0x01, 0x00, ...]
+        let mut identity_pk = [0u8; 32];
+        identity_pk[0] = 0x01;
+
+        // Order-2 point (0, p - 1) -> [0xec, 0xff, ..., 0x7f]
+        let mut order2_pk = [0xffu8; 32];
+        order2_pk[0] = 0xec;
+        order2_pk[31] = 0x7f;
+
+        // Order-4 points (±sqrt(-1), 0) -> y = 0, sign bit 0 or 1
+        let order4_pos = [0u8; 32];
+        let mut order4_neg = [0u8; 32];
+        order4_neg[31] = 0x80;
+
+        // Order-8 small-subgroup points on Ed25519 (RFC 8032 / ZIP-215 canonical encodings)
+        let order8_a = unhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa");
+        let order8_b = unhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a");
+
+        // Classic R = Identity, S = 0 universal forgery payload
+        let mut r_id_s_zero_sig = [0u8; 64];
+        r_id_s_zero_sig[0] = 0x01;
+
+        for weak_vec in [
+            identity_pk.to_vec(),
+            order2_pk.to_vec(),
+            order4_pos.to_vec(),
+            order4_neg.to_vec(),
+            order8_a.clone(),
+            order8_b.clone(),
+        ] {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&weak_vec);
+            assert!(
+                !ed25519_verify(&pk, b"arbitrary-drain-mandate", &r_id_s_zero_sig),
+                "Small-subgroup / identity public key must be rejected"
+            );
+
+            // Also test via EVM ABI dispatch
+            let digest = keccak256(b"weak-key-abi-test");
+            let calldata = encode_verify_mandate_call(&digest, &r_id_s_zero_sig, &pk);
+            let res = dispatch_evm_calldata(&calldata).expect("ABI dispatch returns valid=false");
+            assert_eq!(res[31], 0, "ABI verifyMandate must return false for 8-torsion key");
+        }
+
+        // Valid public key paired with 8-torsion R and S=0 must also be rejected
+        let valid_seed = [0x55u8; 32];
+        let valid_pk = ed25519_public_key(&valid_seed);
+        let mut r_ord8_s_zero = [0u8; 64];
+        r_ord8_s_zero[..32].copy_from_slice(&order8_a);
+        assert!(!ed25519_verify(&valid_pk, b"msg", &r_ord8_s_zero));
+    }
 }

@@ -4,9 +4,10 @@ const ARBITRUM_ONE_AAVE_V3_POOL = "0x794a61358D6845594F94dc1DB02A252b5b4814aD";
 const ARBITRUM_ONE_AARB_USDCN = "0x724dc807b04555b71ed48a6896b6F41593b8C637";
 
 const state = {
-  principalUsdc: 1000.0,
-  ownerYieldUsdc: 2.500521,
-  escrowLockedUsdc: 0.0,
+  gatewayConnected: false,
+  principalUsdc: null,
+  ownerYieldUsdc: null,
+  escrowLockedUsdc: null,
   rollingSpendUsdc: 0.0,
   rollingTxCount: 0,
   maxPerTxUsdc: 10.0,
@@ -14,12 +15,26 @@ const state = {
   minRepBps: 8000,
   escrowThresholdUsdc: 5.0,
   verifierTrack: "eip712",
-  liveAprPercent: 3.0423,
+  verifierScheme: "EIP712-SECP256K1-V1",
+  mandateDigest: null,
+  mandateAuthorizer: null,
+  zeroDev: null,
+  stylusWasm: null,
+  liveAprPercent: 0,
   liveBlockNumber: 0,
 };
 
 function el(id) {
   return document.getElementById(id);
+}
+
+function escapeHtml(raw) {
+  return String(raw ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function formatNumber(n, decimals = 2) {
@@ -38,38 +53,17 @@ function switchTab(tabName) {
   }
 }
 
-async function sha256HexBrowser(input) {
-  const bytes = new TextEncoder().encode(input);
-  const hashBuf = await crypto.subtle.digest("SHA-256", bytes);
-  return (
-    "0x" +
-    Array.from(new Uint8Array(hashBuf))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("")
-  );
-}
-
-async function refreshMandateDigest() {
-  const payload = JSON.stringify({
-    chainId: 42161,
-    name: "MandateVault",
-    version: "1",
-    maxPerTx: Math.round(state.maxPerTxUsdc * 1e6),
-    maxRolling24h: Math.round(state.maxRolling24hUsdc * 1e6),
-    minProviderReputationBps: state.minRepBps,
-    escrowThreshold: Math.round(state.escrowThresholdUsdc * 1e6),
-    verifierTrack: state.verifierTrack,
-  });
-  const digest = await sha256HexBrowser(payload);
-  const schemeLabel =
-    state.verifierTrack === "stylus" ? "STYLUS-ED25519-AP2-V1" : "EIP712-SECP256K1-V1";
-  el("mandateDigestBox").textContent = `[${schemeLabel}] Digest: ${digest.slice(0, 38)}...`;
-}
-
 function renderVaultMetrics() {
-  el("vaultPrincipal").innerHTML = `${formatNumber(state.principalUsdc, 6)} <small>USDC</small>`;
-  el("ownerYield").innerHTML = `+${formatNumber(state.ownerYieldUsdc, 6)} <small>aArbUSDCn</small>`;
-  el("escrowLocked").innerHTML = `${formatNumber(state.escrowLockedUsdc, 6)} <small>USDC</small>`;
+  if (!state.gatewayConnected || state.principalUsdc === null) {
+    el("vaultPrincipal").innerHTML = `-- <small>USDC (gateway offline)</small>`;
+    el("ownerYield").innerHTML = `-- <small>aArbUSDCn</small>`;
+    el("escrowLocked").innerHTML = `-- <small>USDC</small>`;
+  } else {
+    el("vaultPrincipal").innerHTML = `${formatNumber(state.principalUsdc, 6)} <small>USDC</small>`;
+    el("ownerYield").innerHTML = `+${formatNumber(state.ownerYieldUsdc, 6)} <small>aArbUSDCn</small>`;
+    el("escrowLocked").innerHTML = `${formatNumber(state.escrowLockedUsdc, 6)} <small>USDC</small>`;
+  }
+
   el("rollingSpendVal").textContent = formatNumber(state.rollingSpendUsdc, 2);
   el("rollingCapVal").textContent = formatNumber(state.maxRolling24hUsdc, 2);
   el("activeWindowTxCount").textContent = `${state.rollingTxCount} active window tx(s)`;
@@ -78,6 +72,45 @@ function renderVaultMetrics() {
   const fill = el("rollingMeterFill");
   fill.style.width = `${pct.toFixed(1)}%`;
   fill.classList.toggle("danger", pct >= 85);
+
+  if (state.zeroDev && el("zeroDevStatusReadout")) {
+    el("zeroDevStatusReadout").textContent =
+      `Kernel ${state.zeroDev.kernelAddress.slice(0, 10)}... · Epoch #${state.zeroDev.installEpoch} · Session ${state.zeroDev.sessionKeyAddress.slice(0, 10)}... · ERC-1271=0xffffffff`;
+  } else if (el("zeroDevStatusReadout")) {
+    el("zeroDevStatusReadout").textContent =
+      "ZeroDev ERC-7579 Validator offline (run 'npm run serve:gateway' for live Kernel v3.1 UserOp execution)";
+  }
+
+  if (state.stylusWasm && el("stylusWasmSizeVal")) {
+    el("stylusWasmSizeVal").innerHTML =
+      `${Number(state.stylusWasm.rawBytes).toLocaleString("en-US")} B <small>(${Number(state.stylusWasm.brotliBytes).toLocaleString("en-US")} B Brotli)</small>`;
+  }
+}
+
+function applyGatewayVaultTelemetry(tv) {
+  if (!tv) return;
+  state.gatewayConnected = true;
+  state.principalUsdc = Number(tv.activePrincipalUsdc);
+  state.ownerYieldUsdc = Number(tv.claimableOwnerYieldUsdc);
+  state.escrowLockedUsdc = Number(tv.escrowedUsdc);
+  state.rollingSpendUsdc = Number(tv.rolling24hSpendUsdc);
+  state.rollingTxCount = Number(tv.rolling24hTxCount);
+  if (tv.rolling24hCapUsdc !== undefined) state.maxRolling24hUsdc = Number(tv.rolling24hCapUsdc);
+  if (tv.maxPerTxUsdc !== undefined) state.maxPerTxUsdc = Number(tv.maxPerTxUsdc);
+  if (tv.minRepBps !== undefined) state.minRepBps = Number(tv.minRepBps);
+  if (tv.escrowThresholdUsdc !== undefined) state.escrowThresholdUsdc = Number(tv.escrowThresholdUsdc);
+  if (tv.verifierTrack) state.verifierTrack = tv.verifierTrack;
+  if (tv.verifierScheme) state.verifierScheme = tv.verifierScheme;
+  if (tv.mandateDigest) state.mandateDigest = tv.mandateDigest;
+  if (tv.mandateAuthorizer) state.mandateAuthorizer = tv.mandateAuthorizer;
+  if (tv.zeroDev) state.zeroDev = tv.zeroDev;
+  if (tv.stylusWasm) state.stylusWasm = tv.stylusWasm;
+
+  if (state.mandateDigest) {
+    el("mandateDigestBox").textContent =
+      `[${state.verifierScheme}] On-Chain Digest: ${state.mandateDigest.slice(0, 26)}... · Signer: ${String(state.mandateAuthorizer).slice(0, 14)}...`;
+  }
+  renderVaultMetrics();
 }
 
 function renderTrace({ badgeText, badgeClass, headline, steps }) {
@@ -92,10 +125,10 @@ function renderTrace({ badgeText, badgeClass, headline, steps }) {
     const li = document.createElement("li");
     li.className = `trace-step ${s.revert ? "step-revert" : "step-pass"}`;
     li.innerHTML = `
-      <span class="step-tag">${s.tag}</span>
+      <span class="step-tag">${escapeHtml(s.tag)}</span>
       <div>
-        <strong>${s.title}</strong>
-        <p>${s.detail}</p>
+        <strong>${escapeHtml(s.title)}</strong>
+        <p>${escapeHtml(s.detail)}</p>
       </div>
     `;
     list.appendChild(li);
@@ -109,11 +142,12 @@ async function loadBundledArbitrumSnapshot() {
     const snap = await resp.json();
     applyLiveTelemetry(snap, "Verified Snapshot");
   } catch {
-    // Direct RPC query below populates live telemetry
+    // Browser live RPC below will populate Arbitrum One metrics
   }
 }
 
 function applyLiveTelemetry(data, sourceTag) {
+  if (!data) return;
   state.liveBlockNumber = data.blockNumber;
   state.liveAprPercent = data.supplyAprPercent;
   el("liveBlockNumber").textContent = `#${Number(data.blockNumber).toLocaleString("en-US")}`;
@@ -124,9 +158,28 @@ function applyLiveTelemetry(data, sourceTag) {
     `${sourceTag} · Block #${data.blockNumber} · aArbUSDCn LiquidityIndex=${String(data.liquidityIndexRay).slice(0, 10)}...`;
 }
 
-async function syncLiveArbitrumRpc() {
+async function syncGatewayAndArbitrumRpc() {
   const btn = el("refreshRpcBtn");
-  btn.textContent = "Querying arb1...";
+  btn.textContent = "Syncing arb1 + EVM...";
+
+  try {
+    const gwResp = await fetch("/api/arbitrum-live");
+    if (gwResp.ok) {
+      const gwData = await gwResp.json();
+      if (gwData.localVault) {
+        applyGatewayVaultTelemetry(gwData.localVault);
+      }
+      if (gwData.arbitrumOne) {
+        applyLiveTelemetry(gwData.arbitrumOne, "LIVE RPC https://arb1.arbitrum.io/rpc");
+        el("rpcStatusLabel").textContent = "LIVE RPC · arb1.arbitrum.io/rpc + LOCAL EVM CONNECTED";
+        btn.textContent = "Sync Live Arbitrum RPC";
+        return;
+      }
+    }
+  } catch {
+    // Gateway may not be running; still try direct Arbitrum One RPC below
+  }
+
   try {
     const paddedUsdc = ARBITRUM_ONE_USDC.slice(2).toLowerCase().padStart(64, "0");
     const paddedAToken = ARBITRUM_ONE_AARB_USDCN.slice(2).toLowerCase().padStart(64, "0");
@@ -186,11 +239,92 @@ async function syncLiveArbitrumRpc() {
     };
 
     applyLiveTelemetry(liveData, "LIVE RPC https://arb1.arbitrum.io/rpc");
-    el("rpcStatusLabel").textContent = "LIVE RPC · arb1.arbitrum.io/rpc (CONNECTED)";
+    el("rpcStatusLabel").textContent = state.gatewayConnected
+      ? "LIVE RPC · arb1.arbitrum.io/rpc + LOCAL EVM CONNECTED"
+      : "LIVE RPC · arb1.arbitrum.io/rpc (LOCAL GATEWAY OFFLINE)";
   } catch {
     el("rpcStatusLabel").textContent = "SNAPSHOT FALLBACK · arb1.arbitrum.io/rpc";
   } finally {
     btn.textContent = "Sync Live Arbitrum RPC";
+  }
+}
+
+async function bindMandateOnBackend(ev) {
+  ev.preventDefault();
+  const payload = {
+    maxPerTxUsdc: Number(el("inputMaxPerTx").value),
+    maxRolling24hUsdc: Number(el("inputMax24h").value),
+    minRepBps: Number(el("inputMinRep").value),
+    escrowThresholdUsdc: Number(el("inputEscrowThreshold").value),
+    verifierTrack: el("selectVerifier").value,
+  };
+
+  try {
+    const resp = await fetch("/api/vault/bind-mandate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+
+    if (!resp.ok || !data.ok) {
+      el("mandateDigestBox").textContent = `BIND FAILED (HTTP ${resp.status}): ${data.error || "Unknown error"}`;
+      renderTrace({
+        badgeText: `BIND ERROR · HTTP ${resp.status}`,
+        badgeClass: "badge-crimson",
+        headline: data.error || `Mandate binding rejected with HTTP ${resp.status}`,
+        steps: [
+          {
+            tag: "REJECT",
+            title: "Backend EIP-712 / Stylus Mandate Binding Rejected",
+            detail: data.error || `HTTP ${resp.status}`,
+            revert: true,
+          },
+        ],
+      });
+      return;
+    }
+
+    if (data.telemetry) {
+      applyGatewayVaultTelemetry(data.telemetry);
+    }
+
+    el("mandateDigestBox").textContent =
+      `[${data.verifierScheme}] Digest: ${data.mandateDigest.slice(0, 26)}... · Sig: ${data.signature.slice(0, 18)}... · Auth: ${data.authorizer.slice(0, 12)}...`;
+
+    renderTrace({
+      badgeText: "MANDATE BOUND · SIGNED",
+      badgeClass: "badge-gold",
+      headline: `Real ${data.verifierScheme} Signature Verified & ZeroDev Session Rotated`,
+      steps: [
+        {
+          tag: "EIP-712",
+          title: `computeMandateDigest() = ${data.mandateDigest.slice(0, 22)}...`,
+          detail: `Verified on ${data.verifierAddress.slice(0, 14)}... by authorizer ${data.authorizer}`,
+        },
+        {
+          tag: "ZERODEV",
+          title: `ZeroDevMandateValidator.registerSessionKey() (Epoch #${data.zeroDev.installEpoch})`,
+          detail: `Bound mandateId=${data.zeroDev.boundMandateId.slice(0, 16)}... | SessionKey=${data.zeroDev.sessionKeyAddress.slice(0, 14)}... | ${data.zeroDev.erc1271Policy}`,
+        },
+      ],
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    el("mandateDigestBox").textContent = `GATEWAY OFFLINE — start 'npm run serve:gateway' (${msg})`;
+    renderTrace({
+      badgeText: "OFFLINE · NO MOCK",
+      badgeClass: "badge-crimson",
+      headline: "Gateway Disconnected: Real backend signing requires 'npm run serve:gateway'",
+      steps: [
+        {
+          tag: "OFFLINE",
+          title: "Cannot Reach POST /api/vault/bind-mandate",
+          detail: `${msg}. Zero-mock policy prohibits fabricating client-side signatures or balances.`,
+          revert: true,
+        },
+      ],
+    });
   }
 }
 
@@ -199,97 +333,85 @@ async function executeScenario(scenario) {
     b.classList.toggle("active-scenario", b.dataset.scenario === scenario);
   }
 
+  let apiResp;
+  let data;
   try {
-    const apiResp = await fetch("/api/vault/simulate-action", {
+    apiResp = await fetch("/api/vault/simulate-action", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ scenario }),
     });
-    if (apiResp.ok) {
-      const data = await apiResp.json();
-      if (data.telemetry) {
-        state.principalUsdc = Number(data.telemetry.activePrincipalUsdc);
-        state.ownerYieldUsdc = Number(data.telemetry.claimableOwnerYieldUsdc);
-        state.escrowLockedUsdc = Number(data.telemetry.escrowedUsdc);
-        state.rollingSpendUsdc = Number(data.telemetry.rolling24hSpendUsdc);
-        state.rollingTxCount = Number(data.telemetry.rolling24hTxCount);
-        renderVaultMetrics();
-      }
-    }
-  } catch {
-    applyDeterministicLocalState(scenario);
-  }
-
-  const verifierLabel =
-    state.verifierTrack === "stylus"
-      ? "StylusCoprocessor.verifyMandate (Ed25519 WASM · 0xf45d01ce)"
-      : "Eip712MandateVerifier.verifyMandate (secp256k1 · 0xf45d01ce)";
-
-  if (scenario === "normal_x402") {
+    data = await apiResp.json().catch(() => ({ ok: false, error: `Invalid JSON (HTTP ${apiResp.status})` }));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
     renderTrace({
-      badgeText: "SETTLED · 200 OK",
-      badgeClass: "badge-sage",
-      headline: "Atomic 0.25 USDC x402 Redemption Settled (~158,400 gas · <$0.0002 on Arb1)",
-      steps: [
-        { tag: "HTTP 402", title: "GET /api/x402/market-feed -> 402 Payment Required", detail: "Challenge nonce issued for 250,000 micro-USDC (0.25 USDC)" },
-        { tag: "VERIFY", title: verifierLabel, detail: "Valid owner signature recovered; non-malleable digest matched" },
-        { tag: "ERC-8004", title: "ERC8004AgentRegistry.checkProviderEligibility()", detail: "Provider 0x1111...8004 score 9,200 bps >= Mandate min 8,000 bps" },
-        { tag: "AAVE V3", title: "IAaveV3Pool.withdraw(USDC, 250000, provider)", detail: "Exact 0.25 USDC principal redeemed; 100% accrued aArbUSDCn yield retained for Owner" },
-        { tag: "UNLOCK", title: "Retry with X-Payment-Proof -> 200 OK", detail: "Provider reputation incremented +25 bps to 9,225 bps" },
-      ],
-    });
-  } else if (scenario === "prompt_injection_overcap") {
-    renderTrace({
-      badgeText: "REVERTED · 0 LOSS",
+      badgeText: "GATEWAY OFFLINE",
       badgeClass: "badge-crimson",
-      headline: "Blocked: PerTxCapExceeded(500000000, " + Math.round(state.maxPerTxUsdc * 1e6) + ")",
+      headline: "Local EVM Backend Unreachable (Zero-Mock Policy Active)",
       steps: [
-        { tag: "INJECT", title: "Adversarial Prompt Override Attempted", detail: "Agent tricked into requesting 500.00 USDC drain to external endpoint" },
-        { tag: "VERIFY", title: verifierLabel, detail: "Human AP2 Mandate cryptographically locks maxPerTx = " + state.maxPerTxUsdc.toFixed(2) + " USDC" },
-        { tag: "REVERT", title: "MandateVault.settleX402Payment -> HARD REVERT", detail: "Custom Error PerTxCapExceeded: 0.000000 USDC transferred; Aave V3 principal untouched", revert: true },
+        {
+          tag: "OFFLINE",
+          title: `POST /api/vault/simulate-action failed (${msg})`,
+          detail: "Start the live EVM gateway with 'npm run serve:gateway' to execute compiled Solidity & wasm32 Stylus bytecode.",
+          revert: true,
+        },
       ],
     });
-  } else if (scenario === "sybil_split_24h") {
-    renderTrace({
-      badgeText: "REVERTED · SYBIL",
-      badgeClass: "badge-crimson",
-      headline: "Blocked: Rolling24hWindowCapExceeded(57000000, " + Math.round(state.maxRolling24hUsdc * 1e6) + ")",
-      steps: [
-        { tag: "SPLIT 1-5", title: "5 × 9.50 USDC Sub-Cap Micro-Orders inside 86,400s Window", detail: "Cumulative sliding window spend reaches 47.50 / " + state.maxRolling24hUsdc.toFixed(2) + " USDC" },
-        { tag: "SPLIT #6", title: "6th Split Order (+9.50 USDC -> 57.00 USDC projected)", detail: "MandateVault._recordRollingSpend prunes 0 expired slots (< 86,400s elapsed)" },
-        { tag: "REVERT", title: "Rolling24hWindowCapExceeded Deterministic Rollback", detail: "Sybil split-order bypass defeated mathematically on-chain", revert: true },
-      ],
-    });
-  } else {
-    renderTrace({
-      badgeText: "REFUNDED TO AAVE",
-      badgeClass: "badge-gold",
-      headline: "Escrow Frozen on SHA-256 Mismatch -> 6.00 USDC Re-Supplied to Aave V3",
-      steps: [
-        { tag: "ESCROW", title: "Order 6.00 USDC >= 5.00 USDC Threshold -> EscrowStatus.Locked", detail: "Principal held in MandateVault timelock escrow with expectedPayloadHash commitment" },
-        { tag: "SHA-256", title: "Agent SDK Detects Corrupted Payload Delivery", detail: "Observed SHA-256 != expectedPayloadHash -> MandateVault.raiseDispute() freezes release" },
-        { tag: "REFUND", title: "MandateVault.resolveDispute(escrowId, true)", detail: "6.00 USDC re-supplied directly into Aave V3 aArbUSDCn; malicious provider slashed -1,500 bps" },
-      ],
-    });
+    return;
   }
-}
 
-function applyDeterministicLocalState(scenario) {
-  state.ownerYieldUsdc += 0.000412;
-  if (scenario === "normal_x402") {
-    if (state.rollingSpendUsdc + 0.25 <= state.maxRolling24hUsdc && state.principalUsdc >= 0.25) {
-      state.principalUsdc -= 0.25;
-      state.rollingSpendUsdc += 0.25;
-      state.rollingTxCount += 1;
+  if (!apiResp.ok || !data.ok) {
+    if (data && data.telemetry) {
+      applyGatewayVaultTelemetry(data.telemetry);
     }
-  } else if (scenario === "sybil_split_24h") {
-    while (state.rollingSpendUsdc + 9.5 <= state.maxRolling24hUsdc && state.principalUsdc >= 9.5) {
-      state.principalUsdc -= 9.5;
-      state.rollingSpendUsdc += 9.5;
-      state.rollingTxCount += 1;
-    }
+    renderTrace({
+      badgeText: `ERROR · HTTP ${apiResp.status}`,
+      badgeClass: "badge-crimson",
+      headline: data?.error || `Execution failed with HTTP ${apiResp.status}`,
+      steps: [
+        {
+          tag: `HTTP ${apiResp.status}`,
+          title: "Backend EVM Execution Returned Failure",
+          detail: data?.error || `HTTP ${apiResp.status}`,
+          revert: true,
+        },
+      ],
+    });
+    return;
   }
-  renderVaultMetrics();
+
+  if (data.telemetry) {
+    applyGatewayVaultTelemetry(data.telemetry);
+  }
+
+  let badgeText = String(data.status || "EXECUTED");
+  let badgeClass = "badge-sage";
+  let headline = `Executed ${scenario} (gas=${data.gasUsed ?? "0"})`;
+
+  if (data.status === "SETTLED_ATOMIC") {
+    badgeText = "SETTLED · 200 OK";
+    badgeClass = "badge-sage";
+    headline = `Atomic 0.25 USDC x402 Settled (gas=${Number(data.gasUsed).toLocaleString("en-US")} · tx=${String(data.txHash).slice(0, 14)}...)`;
+  } else if (data.status === "DETERMINISTIC_REVERT") {
+    badgeText = `REVERTED · ${data.revertedWith}`;
+    badgeClass = "badge-crimson";
+    headline = `Blocked On-Chain: ${data.revertedWith} (gas=${Number(data.gasUsed).toLocaleString("en-US")} · 0 USDC lost)`;
+  } else if (data.status === "DISPUTE_REFUNDED_TO_AAVE") {
+    badgeText = "REFUNDED TO AAVE";
+    badgeClass = "badge-gold";
+    headline = `Escrow #${data.escrowId} Frozen & Re-Supplied to Aave V3 (total gas=${Number(data.gasUsed).toLocaleString("en-US")} · rep ${data.providerRepBefore}->${data.providerRepAfter} bps)`;
+  } else if (data.status === "ZERODEV_USEROP_SETTLED") {
+    badgeText = "ZERODEV ERC-7579 · 200 OK";
+    badgeClass = "badge-sage";
+    headline = `Kernel UserOp Settled (gas=${Number(data.gasUsed).toLocaleString("en-US")} · ERC-1271=${data.erc1271Permit2Check})`;
+  }
+
+  renderTrace({
+    badgeText,
+    badgeClass,
+    headline,
+    steps: Array.isArray(data.steps) ? data.steps : [],
+  });
 }
 
 // Event Wiring
@@ -298,19 +420,10 @@ for (const btn of document.querySelectorAll(".tab-btn")) {
 }
 
 el("refreshRpcBtn").addEventListener("click", () => {
-  syncLiveArbitrumRpc();
+  syncGatewayAndArbitrumRpc();
 });
 
-el("mandateForm").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  state.maxPerTxUsdc = Number(el("inputMaxPerTx").value) || 10;
-  state.maxRolling24hUsdc = Number(el("inputMax24h").value) || 50;
-  state.minRepBps = Number(el("inputMinRep").value) || 8000;
-  state.escrowThresholdUsdc = Number(el("inputEscrowThreshold").value) || 5;
-  state.verifierTrack = el("selectVerifier").value;
-  renderVaultMetrics();
-  refreshMandateDigest();
-});
+el("mandateForm").addEventListener("submit", bindMandateOnBackend);
 
 for (const btn of document.querySelectorAll(".scenario-btn")) {
   btn.addEventListener("click", () => {
@@ -325,6 +438,5 @@ if (urlTab && ["vault", "stylus", "proof", "sdk"].includes(urlTab)) {
 }
 
 renderVaultMetrics();
-refreshMandateDigest();
 await loadBundledArbitrumSnapshot();
-await syncLiveArbitrumRpc();
+await syncGatewayAndArbitrumRpc();

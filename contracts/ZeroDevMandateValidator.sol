@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import {IERC7579Module, IERC7579Validator, PackedUserOperation} from "./interfaces/IERC7579Validator.sol";
 import {IERC8004Registry} from "./interfaces/IERC8004Registry.sol";
+import {IMandateVerifier} from "./interfaces/IMandateVerifier.sol";
 import {MandateVault} from "./MandateVault.sol";
 
 /// @title ZeroDevMandateValidator
@@ -14,22 +15,28 @@ import {MandateVault} from "./MandateVault.sol";
 ///         Security properties enforced at the ERC-4337 `validateUserOp` boundary:
 ///         1. Strict EIP-2 low-`s` non-malleable `secp256k1` ECDSA verification (supports raw `userOpHash` and
 ///            EIP-191 `eth_sign` wrapped hashes for ZeroDev SDK & hardware-signer compatibility).
-///         2. Uninstall epoch isolation (`installEpoch`): uninstalling the module invalidates all prior session keys
+///         2. Arbitrary ERC-1271 signing disabled (`isValidSignatureWithSender` unconditionally returns
+///            `0xffffffff`) so scoped AI session keys cannot sign Permit2, Seaport, CoW, or EIP-2612 approvals.
+///         3. Uninstall epoch isolation (`installEpoch`): uninstalling the module invalidates all prior session keys
 ///            in O(1), preventing stale-session resurrection on re-install.
-///         3. Strict ERC-7579 `execute(bytes32 mode, bytes executionCalldata)` (`0xe9ae5c53`) inspection:
+///         4. Strict ERC-7579 `execute(bytes32 mode, bytes executionCalldata)` (`0xe9ae5c53`) inspection:
 ///            - Only `CALLTYPE_SINGLE | EXECTYPE_DEFAULT` (`bytes32(0)`) is permitted; `CALLTYPE_DELEGATECALL` (`0xff`)
 ///              and uninspected `CALLTYPE_BATCH` (`0x01`) are deterministically rejected.
 ///            - Enforces `value == 0` (blocks native ETH drain) and `target == session.mandateVault`.
 ///            - Only `MandateVault.settleX402Payment` (and optionally defensive `MandateVault.raiseDispute`) selectors
 ///              are permitted; privileged owner functions (`withdrawPrincipal`, `harvestYield`, `emergencyExitAave`,
 ///              `setPaused`, etc.) are unconditionally blocked.
-///         4. Live cross-contract validation against `MandateVault` & `ERC8004AgentRegistry`:
-///            - Verifies vault is unpaused, AP2 mandate is unrevoked, `paymentNonce` is unused, and `mandate.agent`
-///              matches the Kernel smart account (`userOp.sender`).
-///            - Enforces session per-tx ceiling, vault principal sufficiency (ring-fencing owner Aave V3 yield),
+///         5. Live cross-contract validation against `MandateVault` & `ERC8004AgentRegistry`:
+///            - Requires non-zero `boundMandateId` (blocks wildcard mandate swapping).
+///            - Verifies vault is unpaused, AP2 mandate is unrevoked, `paymentNonce` is unused, `mandateSignature`
+///              verifies via `IMandateVerifier`, and `mandate.agent` matches the smart account (`userOp.sender`).
+///            - Enforces session & mandate per-tx ceiling, vault principal sufficiency (ring-fencing owner yield),
 ///              and live 86,400-second rolling spend headroom (`getRolling24hSpend` & `getGlobalRolling24hSpend`).
-///            - Enforces sorted-pair Merkle allowlist proof and live ERC-8004 provider eligibility & reputation bps.
-///         5. Returns ERC-4337 packed `ValidationData` intersecting the session key's and AP2 mandate's
+///            - Enforces sorted-pair Merkle allowlist proof for both session and mandate roots, plus ERC-8004 gate.
+///            - Note on ERC-4337 ERC-7562 bundler rules: because `validateUserOp` inspects non-associated storage in
+///              `MandateVault` and `ERC8004AgentRegistry`, production public bundlers require this validator entity to
+///              be staked on EntryPoint v0.7 (or bundler-allowlisted) per ERC-7562 `[STO-010]`/`[STO-022]`.
+///         6. Returns ERC-4337 packed `ValidationData` intersecting the session key's and AP2 mandate's
 ///            `[validAfter, validUntil]` validity windows for native EntryPoint v0.7 enforcement.
 contract ZeroDevMandateValidator is IERC7579Validator {
     // -------------------------------------------------------------------------
@@ -82,6 +89,10 @@ contract ZeroDevMandateValidator is IERC7579Validator {
     error InsufficientProviderReputation(address provider, uint16 actualBps, uint16 requiredBps);
     error InvalidEscrowId(uint256 escrowId);
     error SessionKeyNotFound(address sessionKey);
+    error InvalidBoundMandateId();
+    error UnapprovedMandateVerifier(address verifier);
+    error InvalidMandateSignatureInUserOp(address recoveredAuthorizer);
+    error MandateAllowlistRootMismatch(bytes32 mandateRoot, bytes32 sessionRoot);
 
     // -------------------------------------------------------------------------
     // Data Structures
@@ -306,44 +317,15 @@ contract ZeroDevMandateValidator is IERC7579Validator {
     }
 
     /// @inheritdoc IERC7579Validator
+    /// @notice Arbitrary off-chain ERC-1271 signing is strictly disabled for scoped AI Agent session keys.
+    ///         Always returns `ERC1271_INVALID` (`0xffffffff`), blocking Permit2, Seaport, CoW Swap, and
+    ///         EIP-2612 off-chain signatures that would bypass `validateUserOp` callData & cap checks.
     function isValidSignatureWithSender(
         address /* sender */,
-        bytes32 hash,
-        bytes calldata signature
-    ) external view override returns (bytes4) {
-        AccountConfig storage acct = _accounts[msg.sender];
-        if (!acct.initialized) {
-            return ERC1271_INVALID;
-        }
-
-        address matchedSessionKey = _resolveActiveSessionSigner(
-            msg.sender,
-            acct.installEpoch,
-            hash,
-            signature
-        );
-        if (matchedSessionKey == address(0)) {
-            return ERC1271_INVALID;
-        }
-
-        SessionPolicy storage policy = _sessions[msg.sender][acct.installEpoch][matchedSessionKey];
-
-        if (block.timestamp < policy.validAfter) {
-            return ERC1271_INVALID;
-        }
-        if (policy.validUntil != 0 && block.timestamp > policy.validUntil) {
-            return ERC1271_INVALID;
-        }
-
-        MandateVault vault = MandateVault(policy.mandateVault);
-        if (vault.paused()) {
-            return ERC1271_INVALID;
-        }
-        if (policy.boundMandateId != bytes32(0) && vault.revokedMandates(policy.boundMandateId)) {
-            return ERC1271_INVALID;
-        }
-
-        return ERC1271_MAGIC_VALUE;
+        bytes32 /* hash */,
+        bytes calldata /* signature */
+    ) external pure override returns (bytes4) {
+        return ERC1271_INVALID;
     }
 
     // -------------------------------------------------------------------------
@@ -401,8 +383,8 @@ contract ZeroDevMandateValidator is IERC7579Validator {
     ) private view returns (uint256 validationData) {
         (
             MandateVault.Mandate memory mandate,
-            ,
-            ,
+            bytes memory mandateSignature,
+            bytes memory verifierContext,
             MandateVault.X402SettlementRequest memory req
         ) = abi.decode(
             encodedArgs,
@@ -412,7 +394,7 @@ contract ZeroDevMandateValidator is IERC7579Validator {
         if (mandate.agent != smartAccount) {
             revert AgentAccountMismatch(mandate.agent, smartAccount);
         }
-        if (policy.boundMandateId != bytes32(0) && mandate.mandateId != policy.boundMandateId) {
+        if (policy.boundMandateId == bytes32(0) || mandate.mandateId != policy.boundMandateId) {
             revert MandateIdMismatch(mandate.mandateId, policy.boundMandateId);
         }
 
@@ -456,12 +438,35 @@ contract ZeroDevMandateValidator is IERC7579Validator {
             revert GlobalRolling24hCapExceeded(globalActive24h + req.amount, globalCap, globalNextExpiry);
         }
 
-        // Enforce sorted-pair Merkle allowlist (exact leaf parity with MandateVault.sol)
-        if (policy.allowedProvidersRoot != bytes32(0)) {
+        // Enforce sorted-pair Merkle allowlist across both session policy and AP2 mandate roots
+        if (policy.allowedProvidersRoot != bytes32(0) && mandate.allowedProvidersRoot != bytes32(0)) {
+            if (mandate.allowedProvidersRoot != policy.allowedProvidersRoot) {
+                revert MandateAllowlistRootMismatch(mandate.allowedProvidersRoot, policy.allowedProvidersRoot);
+            }
+        }
+        bytes32 effectiveRoot = policy.allowedProvidersRoot != bytes32(0)
+            ? policy.allowedProvidersRoot
+            : mandate.allowedProvidersRoot;
+        if (effectiveRoot != bytes32(0)) {
             bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(req.provider, req.categoryHash))));
-            if (!_verifyMerkleProof(req.merkleProof, policy.allowedProvidersRoot, leaf)) {
+            if (!_verifyMerkleProof(req.merkleProof, effectiveRoot, leaf)) {
                 revert UnauthorizedProvider(req.provider);
             }
+        }
+
+        // Verify AP2 Mandate cryptographic signature at validateUserOp to defeat bundler gas-griefing
+        address verifier = mandate.verifierOverride == address(0) ? vault.defaultVerifier() : mandate.verifierOverride;
+        if (!vault.approvedVerifiers(verifier)) {
+            revert UnapprovedMandateVerifier(verifier);
+        }
+        bytes32 mandateDigest = vault.computeMandateDigest(mandate);
+        (bool mandateSigValid, address authorizer) = IMandateVerifier(verifier).verifyMandate(
+            mandateDigest,
+            mandateSignature,
+            verifierContext
+        );
+        if (!mandateSigValid || (authorizer != vault.owner() && !vault.delegatedAuthorizers(authorizer))) {
+            revert InvalidMandateSignatureInUserOp(authorizer);
         }
 
         // Enforce live ERC-8004 identity, capability, and reputation threshold
@@ -586,6 +591,9 @@ contract ZeroDevMandateValidator is IERC7579Validator {
     function _validateSessionConfig(SessionInitConfig memory cfg) private view {
         if (cfg.mandateVault == address(0) || cfg.sessionKey == address(0)) {
             revert InvalidZeroAddress();
+        }
+        if (cfg.boundMandateId == bytes32(0)) {
+            revert InvalidBoundMandateId();
         }
         if (cfg.maxPerTx == 0 || cfg.maxRolling24h == 0 || cfg.maxPerTx > cfg.maxRolling24h) {
             revert InvalidSessionCaps(cfg.maxPerTx, cfg.maxRolling24h);

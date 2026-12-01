@@ -631,14 +631,15 @@ pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     sig
 }
 
-/// Verifies an RFC 8032 Ed25519 signature (`[8][S]B == [8]R + [8][k]A`) with strict canonical `S < L` check.
+/// Verifies an RFC 8032 Ed25519 signature (`[8][S]B == [8]R + [8][k]A`) with strict canonical `S < L` check
+/// and small-subgroup (identity / 8-torsion) rejection on both `A` and `R`.
 pub fn ed25519_verify(pubkey: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];
     r_bytes.copy_from_slice(&signature[..32]);
     s_bytes.copy_from_slice(&signature[32..64]);
 
-    if !is_canonical_scalar(&s_bytes) {
+    if s_bytes == [0u8; 32] || !is_canonical_scalar(&s_bytes) {
         return false;
     }
 
@@ -651,6 +652,17 @@ pub fn ed25519_verify(pubkey: &[u8; 32], message: &[u8], signature: &[u8; 64]) -
         None => return false,
     };
 
+    // Reject identity and all 2-/4-/8-torsion small-subgroup points (`[8]A == Identity` or `[8]R == Identity`).
+    // Because #E(Fp) = 8 * L (prime L), [8]P == Identity iff ord(P) | 8, which otherwise allows universal forgery.
+    let a_8 = a_point.mul_by_8();
+    if a_point.equals_projective(GePoint::IDENTITY) || a_8.equals_projective(GePoint::IDENTITY) {
+        return false;
+    }
+    let r_8 = r_point.mul_by_8();
+    if r_point.equals_projective(GePoint::IDENTITY) || r_8.equals_projective(GePoint::IDENTITY) {
+        return false;
+    }
+
     let mut hk = Sha512::new();
     hk.update(&r_bytes);
     hk.update(pubkey);
@@ -658,9 +670,9 @@ pub fn ed25519_verify(pubkey: &[u8; 32], message: &[u8], signature: &[u8; 64]) -
     let k_wide = hk.finalize();
 
     // Cofactored verification: [8]([S]B) == [8]R + ([k]([8]A))
-    // Since #[E(Fp)] = 8*L, [8]A has order dividing L, so [k_wide]([8]A) == [k_wide mod L]([8]A).
+    // Since #[E(Fp)] = 8*L, [8]A has order L (non-zero checked above), so [k_wide]([8]A) == [k_wide mod L]([8]A).
     let lhs = GePoint::basepoint().mul_by_8().scalar_mul_le(&s_bytes);
-    let rhs = r_point.mul_by_8().add(a_point.mul_by_8().scalar_mul_le(&k_wide));
+    let rhs = r_8.add(a_8.scalar_mul_le(&k_wide));
 
     lhs.equals_projective(rhs)
 }

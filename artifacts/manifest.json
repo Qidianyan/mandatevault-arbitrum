@@ -1,11 +1,11 @@
 {
   "compiler": "0.8.28+commit.7893614a.Emscripten.clang",
-  "compiledAt": "2026-11-19T15:34:24.917Z",
+  "compiledAt": "2026-12-01T19:00:40.018Z",
   "contracts": {
     "ERC8004AgentRegistry": {
       "sourceName": "ERC8004AgentRegistry.sol",
-      "bytecodeBytes": 3700,
-      "deployedBytes": 3543
+      "bytecodeBytes": 4836,
+      "deployedBytes": 4658
     },
     "Eip712MandateVerifier": {
       "sourceName": "Eip712MandateVerifier.sol",
@@ -14,13 +14,13 @@
     },
     "MandateVault": {
       "sourceName": "MandateVault.sol",
-      "bytecodeBytes": 15998,
-      "deployedBytes": 14591
+      "bytecodeBytes": 17330,
+      "deployedBytes": 15883
     },
     "ZeroDevMandateValidator": {
       "sourceName": "ZeroDevMandateValidator.sol",
-      "bytecodeBytes": 9079,
-      "deployedBytes": 9053
+      "bytecodeBytes": 9741,
+      "deployedBytes": 9715
     },
     "IAaveV3Pool": {
       "sourceName": "interfaces/IAaveV3Pool.sol",
